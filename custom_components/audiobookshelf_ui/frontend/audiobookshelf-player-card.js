@@ -672,6 +672,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         }
         #brand-trigger {
           cursor: pointer;
+          touch-action: manipulation;
+          padding: 4px 2px;
         }
         .user-pill, .profile-select {
           font-size: 12px;
