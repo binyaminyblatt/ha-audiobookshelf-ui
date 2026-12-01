@@ -39,7 +39,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.5.0"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.0"
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
@@ -658,7 +658,23 @@ async def ws_item(
 
     item = _normalize_item(raw, secret, ctx)
     media = raw.get("media") or {}
-    item["description"] = (media.get("metadata") or {}).get("description") or ""
+    meta = media.get("metadata") or {}
+    narrators = meta.get("narrators") or []
+    series_list = meta.get("series") or []
+    series_parts = []
+    for s in series_list:
+        if isinstance(s, dict) and s.get("name"):
+            seq = s.get("sequence")
+            series_parts.append(f"{s['name']} #{seq}" if seq else str(s["name"]))
+    item["subtitle"] = meta.get("subtitle") or ""
+    item["narrator"] = meta.get("narratorName") or (
+        ", ".join(str(n) for n in narrators if n) if isinstance(narrators, list) else ""
+    )
+    item["series"] = ", ".join(series_parts) or (meta.get("seriesName") or "")
+    item["genres"] = meta.get("genres") or []
+    item["published_year"] = meta.get("publishedYear") or ""
+    item["publisher"] = meta.get("publisher") or ""
+    item["description"] = meta.get("description") or ""
     item["chapters"] = [
         {
             "id": ch.get("id"),
