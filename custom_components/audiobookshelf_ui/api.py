@@ -1,0 +1,164 @@
+"""Audiobookshelf API helpers, user token resolution, and signed proxy URLs."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote, urlencode
+
+import aiohttp
+from homeassistant.const import CONF_URL
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
+
+from .const import (
+    ABS_PLUS_DOMAIN,
+    CONF_LINKED_USERS,
+    DOMAIN,
+    HTTP_TIMEOUT_SECONDS,
+    SIGNED_URL_TTL_SECONDS,
+)
+
+_STORAGE_KEY = f"{DOMAIN}.secret"
+_STORAGE_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class UserContext:
+    """Resolved Audiobookshelf connection for a specific Home Assistant user."""
+
+    ha_user_id: str
+    abs_user_id: str
+    username: str
+    base_url: str
+    api_key: str
+    entry_id: str
+
+
+def resolve_user_context(hass: HomeAssistant, ha_user_id: str | None) -> UserContext | None:
+    """Resolve the Audiobookshelf token for the given Home Assistant user ID.
+
+    Strictly returns None if the user is not explicitly mapped in
+    audiobookshelf_plus's linked_users — never falls back to a default user.
+    """
+    if not ha_user_id:
+        return None
+
+    for entry in hass.config_entries.async_entries(ABS_PLUS_DOMAIN):
+        base_url = str(entry.data.get(CONF_URL, "")).rstrip("/")
+        if not base_url:
+            continue
+        linked_users = entry.options.get(CONF_LINKED_USERS) or {}
+        if not isinstance(linked_users, dict):
+            continue
+        for abs_user_id, info in linked_users.items():
+            if not isinstance(info, dict):
+                continue
+            if info.get("ha_user_id") == ha_user_id and info.get("api_key"):
+                return UserContext(
+                    ha_user_id=ha_user_id,
+                    abs_user_id=str(abs_user_id),
+                    username=str(info.get("username") or abs_user_id),
+                    base_url=base_url,
+                    api_key=str(info["api_key"]),
+                    entry_id=entry.entry_id,
+                )
+    return None
+
+
+async def async_get_or_create_secret(hass: HomeAssistant) -> bytes:
+    """Load or generate the HMAC secret used to sign cover/stream URLs."""
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if "secret" in domain_data:
+        return domain_data["secret"]
+
+    store: Store[dict[str, str]] = Store(hass, _STORAGE_VERSION, _STORAGE_KEY)
+    stored = await store.async_load()
+    if isinstance(stored, dict) and stored.get("secret"):
+        secret = stored["secret"].encode("utf-8")
+    else:
+        raw = secrets.token_hex(32)
+        await store.async_save({"secret": raw})
+        secret = raw.encode("utf-8")
+
+    domain_data["secret"] = secret
+    return secret
+
+
+def _compute_sig(secret: bytes, kind: str, target: str, uid: str, exp: int) -> str:
+    payload = f"{kind}:{target}:{uid}:{exp}".encode("utf-8")
+    return hmac.new(secret, payload, hashlib.sha256).hexdigest()
+
+
+def verify_signed_params(
+    secret: bytes, kind: str, target: str, uid: str | None, exp_raw: str | None, sig: str | None
+) -> bool:
+    """Verify an HMAC-signed proxy URL."""
+    if not uid or not exp_raw or not sig:
+        return False
+    try:
+        exp = int(exp_raw)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    expected = _compute_sig(secret, kind, target, uid, exp)
+    return hmac.compare_digest(expected, sig)
+
+
+def sign_cover_url(secret: bytes, item_id: str, uid: str) -> str:
+    """Build a signed HA-proxied cover URL."""
+    exp = int(time.time()) + SIGNED_URL_TTL_SECONDS
+    sig = _compute_sig(secret, "cover", item_id, uid, exp)
+    qs = urlencode({"uid": uid, "exp": exp, "sig": sig})
+    return f"/api/{DOMAIN}/cover/{quote(item_id, safe='')}?{qs}"
+
+
+def sign_stream_url(secret: bytes, content_path: str, uid: str) -> str:
+    """Build a signed HA-proxied audio stream URL."""
+    exp = int(time.time()) + SIGNED_URL_TTL_SECONDS
+    sig = _compute_sig(secret, "stream", content_path, uid, exp)
+    qs = urlencode({"path": content_path, "uid": uid, "exp": exp, "sig": sig})
+    return f"/api/{DOMAIN}/stream?{qs}"
+
+
+class AbsApiError(Exception):
+    """Error communicating with Audiobookshelf."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+async def abs_request(
+    hass: HomeAssistant,
+    ctx: UserContext,
+    method: str,
+    path: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+) -> Any:
+    """Make an authenticated REST request to Audiobookshelf as the mapped user."""
+    session = async_get_clientsession(hass)
+    url = f"{ctx.base_url}{path}"
+    headers = {"Authorization": f"Bearer {ctx.api_key}"}
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+
+    async with session.request(
+        method, url, headers=headers, json=json_body, params=params, timeout=timeout
+    ) as resp:
+        if resp.status >= 400:
+            text = await resp.text()
+            raise AbsApiError(resp.status, text or f"HTTP {resp.status}")
+        if resp.status == 204:
+            return None
+        ctype = resp.headers.get("Content-Type", "")
+        if "application/json" in ctype:
+            return await resp.json()
+        return await resp.text()

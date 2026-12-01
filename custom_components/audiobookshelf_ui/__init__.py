@@ -1,0 +1,648 @@
+"""Audiobookshelf UI companion integration for Home Assistant."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+import voluptuous as vol
+from homeassistant.components import websocket_api
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from .api import (
+    AbsApiError,
+    UserContext,
+    abs_request,
+    async_get_or_create_secret,
+    resolve_user_context,
+    sign_cover_url,
+    sign_stream_url,
+    verify_signed_params,
+)
+from .const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
+
+_VIEWS_KEY = f"{DOMAIN}_views_registered"
+_WS_KEY = f"{DOMAIN}_ws_registered"
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up Audiobookshelf UI from a config entry."""
+    await async_get_or_create_secret(hass)
+
+    if not hass.data.get(_VIEWS_KEY):
+        hass.http.register_view(AudiobookshelfCoverProxyView(hass))
+        hass.http.register_view(AudiobookshelfStreamProxyView(hass))
+        hass.data[_VIEWS_KEY] = True
+
+    if not hass.data.get(_WS_KEY):
+        websocket_api.async_register_command(hass, ws_me)
+        websocket_api.async_register_command(hass, ws_continue_listening)
+        websocket_api.async_register_command(hass, ws_library_items)
+        websocket_api.async_register_command(hass, ws_item)
+        websocket_api.async_register_command(hass, ws_play)
+        websocket_api.async_register_command(hass, ws_sync)
+        websocket_api.async_register_command(hass, ws_close_session)
+        hass.data[_WS_KEY] = True
+
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a config entry."""
+    return True
+
+
+def _require_context(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg_id: int
+) -> UserContext | None:
+    """Resolve UserContext or send an explicit unmapped_user error."""
+    user = connection.user
+    ctx = resolve_user_context(hass, user.id if user else None)
+    if ctx is None:
+        connection.send_error(
+            msg_id,
+            "unmapped_user",
+            "This Home Assistant user is not mapped to an Audiobookshelf account. "
+            "Open Settings → Devices & Services → Audiobookshelf Plus → Configure to map this user.",
+        )
+        return None
+    return ctx
+
+
+def _extract_progress_map(me_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build itemId -> progress dict from /api/me payload."""
+    out: dict[str, dict[str, Any]] = {}
+    for mp in me_data.get("mediaProgress") or []:
+        if not isinstance(mp, dict):
+            continue
+        item_id = mp.get("libraryItemId")
+        if not item_id:
+            continue
+        ep_id = mp.get("episodeId")
+        key = f"{item_id}:{ep_id}" if ep_id else item_id
+        out[key] = {
+            "progress": float(mp.get("progress") or 0),
+            "current_time": float(mp.get("currentTime") or 0),
+            "duration": float(mp.get("duration") or 0),
+            "is_finished": bool(mp.get("isFinished", False)),
+            "last_update": mp.get("lastUpdate"),
+        }
+    return out
+
+
+def _normalize_item(
+    raw: dict[str, Any],
+    secret: bytes,
+    uid: str,
+    progress_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Normalize an Audiobookshelf libraryItem (or in-progress item) for the UI."""
+    item_id = raw.get("id", "")
+    media = raw.get("media") or {}
+    meta = media.get("metadata") or {}
+    ep = raw.get("recentEpisode") or raw.get("episode")
+
+    title = meta.get("title") or "Untitled"
+    author = meta.get("authorName") or ""
+    if not author and isinstance(meta.get("authors"), list):
+        author = ", ".join(a.get("name", "") for a in meta["authors"] if a.get("name"))
+
+    duration = float(media.get("duration") or 0)
+    episode_id = None
+    episode_title = None
+    if isinstance(ep, dict):
+        episode_id = ep.get("id")
+        episode_title = ep.get("title")
+        if ep.get("duration"):
+            duration = float(ep["duration"])
+
+    prog_key = f"{item_id}:{episode_id}" if episode_id else item_id
+    prog = (progress_map or {}).get(prog_key) or (progress_map or {}).get(item_id) or {}
+    if not prog and isinstance(raw.get("userMediaProgress"), dict):
+        ump = raw["userMediaProgress"]
+        prog = {
+            "progress": float(ump.get("progress") or 0),
+            "current_time": float(ump.get("currentTime") or 0),
+            "duration": float(ump.get("duration") or duration),
+            "is_finished": bool(ump.get("isFinished", False)),
+        }
+
+    return {
+        "id": item_id,
+        "library_id": raw.get("libraryId"),
+        "media_type": raw.get("mediaType") or "book",
+        "title": title,
+        "author": author,
+        "episode_id": episode_id,
+        "episode_title": episode_title,
+        "duration": duration,
+        "current_time": float(prog.get("current_time") or 0),
+        "progress": float(prog.get("progress") or 0),
+        "is_finished": bool(prog.get("is_finished", False)),
+        "cover_url": sign_cover_url(secret, item_id, uid) if item_id else None,
+    }
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/me"})
+@websocket_api.async_response
+async def ws_me(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return mapping status, user info, and libraries for the logged-in HA user."""
+    user = connection.user
+    ctx = resolve_user_context(hass, user.id if user else None)
+    if ctx is None:
+        connection.send_result(
+            msg["id"],
+            {
+                "mapped": False,
+                "ha_user_id": user.id if user else None,
+                "ha_user_name": user.name if user else "Unknown",
+            },
+        )
+        return
+
+    try:
+        libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", f"Failed to connect to Audiobookshelf: {err}")
+        return
+
+    libraries = [
+        {
+            "id": lib.get("id"),
+            "name": lib.get("name"),
+            "media_type": lib.get("mediaType"),
+            "icon": lib.get("icon"),
+        }
+        for lib in (libs_resp.get("libraries") or [])
+        if lib.get("id")
+    ]
+
+    connection.send_result(
+        msg["id"],
+        {
+            "mapped": True,
+            "ha_user_id": ctx.ha_user_id,
+            "ha_user_name": user.name if user else ctx.username,
+            "abs_username": ctx.username,
+            "abs_user_id": ctx.abs_user_id,
+            "libraries": libraries,
+        },
+    )
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/continue_listening"})
+@websocket_api.async_response
+async def ws_continue_listening(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return the logged-in user's in-progress items across all libraries."""
+    ctx = _require_context(hass, connection, msg["id"])
+    if ctx is None:
+        return
+
+    secret = await async_get_or_create_secret(hass)
+    try:
+        in_prog = await abs_request(hass, ctx, "GET", "/api/me/items-in-progress")
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    progress_map = _extract_progress_map(me_data or {})
+    raw_items = (in_prog or {}).get("libraryItems") or []
+    items = [_normalize_item(it, secret, ctx.ha_user_id, progress_map) for it in raw_items]
+    connection.send_result(msg["id"], {"items": items})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library_items",
+        vol.Required("library_id"): str,
+        vol.Optional("search", default=""): str,
+        vol.Optional("limit", default=30): int,
+        vol.Optional("page", default=0): int,
+    }
+)
+@websocket_api.async_response
+async def ws_library_items(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Browse or search items in a specific Audiobookshelf library."""
+    ctx = _require_context(hass, connection, msg["id"])
+    if ctx is None:
+        return
+
+    secret = await async_get_or_create_secret(hass)
+    library_id = msg["library_id"]
+    search = (msg.get("search") or "").strip()
+    limit = max(1, min(100, msg["limit"]))
+    page = max(0, msg["page"])
+
+    try:
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        if search:
+            data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{library_id}/search",
+                params={"q": search, "limit": limit},
+            )
+            raw_items = [
+                entry["libraryItem"]
+                for entry in (data.get("book") or []) + (data.get("podcast") or [])
+                if isinstance(entry, dict) and entry.get("libraryItem")
+            ]
+            total = len(raw_items)
+        else:
+            data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{library_id}/items",
+                params={"limit": limit, "page": page, "sort": "addedAt", "desc": 1},
+            )
+            raw_items = (data or {}).get("results") or []
+            total = int((data or {}).get("total") or len(raw_items))
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    progress_map = _extract_progress_map(me_data or {})
+    items = [_normalize_item(it, secret, ctx.ha_user_id, progress_map) for it in raw_items]
+    connection.send_result(msg["id"], {"items": items, "total": total, "page": page})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/item",
+        vol.Required("item_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_item(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Get expanded item details (including podcast episodes and chapters)."""
+    ctx = _require_context(hass, connection, msg["id"])
+    if ctx is None:
+        return
+
+    secret = await async_get_or_create_secret(hass)
+    try:
+        raw = await abs_request(
+            hass,
+            ctx,
+            "GET",
+            f"/api/items/{msg['item_id']}",
+            params={"expanded": 1, "include": "progress"},
+        )
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    item = _normalize_item(raw, secret, ctx.ha_user_id)
+    media = raw.get("media") or {}
+    item["description"] = (media.get("metadata") or {}).get("description") or ""
+    item["chapters"] = [
+        {
+            "id": ch.get("id"),
+            "title": ch.get("title"),
+            "start": float(ch.get("start") or 0),
+            "end": float(ch.get("end") or 0),
+        }
+        for ch in (media.get("chapters") or [])
+    ]
+    item["episodes"] = [
+        {
+            "id": ep.get("id"),
+            "title": ep.get("title"),
+            "duration": float(ep.get("duration") or 0),
+            "published_at": ep.get("publishedAt"),
+        }
+        for ep in (media.get("episodes") or [])
+    ]
+    connection.send_result(msg["id"], {"item": item})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/play",
+        vol.Required("item_id"): str,
+        vol.Optional("episode_id"): vol.Any(str, None),
+    }
+)
+@websocket_api.async_response
+async def ws_play(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Open an Audiobookshelf playback session and return signed stream URLs."""
+    ctx = _require_context(hass, connection, msg["id"])
+    if ctx is None:
+        return
+
+    secret = await async_get_or_create_secret(hass)
+    item_id = msg["item_id"]
+    episode_id = msg.get("episode_id")
+    path = f"/api/items/{item_id}/play/{episode_id}" if episode_id else f"/api/items/{item_id}/play"
+
+    payload = {
+        "deviceInfo": {
+            "clientName": "Home Assistant UI",
+            "deviceId": f"ha_ui_{ctx.ha_user_id}",
+        },
+        "supportedMimeTypes": [
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/aac",
+            "audio/ogg",
+            "audio/flac",
+            "audio/webm",
+        ],
+        "forceDirectPlay": True,
+    }
+
+    try:
+        session = await abs_request(hass, ctx, "POST", path, json_body=payload)
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    tracks = []
+    for tr in session.get("audioTracks") or []:
+        content_url = tr.get("contentUrl") or ""
+        if not content_url:
+            continue
+        tracks.append(
+            {
+                "index": tr.get("index"),
+                "title": tr.get("title") or "",
+                "start_offset": float(tr.get("startOffset") or 0),
+                "duration": float(tr.get("duration") or 0),
+                "mime_type": tr.get("mimeType") or "audio/mpeg",
+                "stream_url": sign_stream_url(secret, content_url, ctx.ha_user_id),
+            }
+        )
+
+    chapters = [
+        {
+            "id": ch.get("id"),
+            "title": ch.get("title") or "",
+            "start": float(ch.get("start") or 0),
+            "end": float(ch.get("end") or 0),
+        }
+        for ch in (session.get("chapters") or [])
+    ]
+
+    connection.send_result(
+        msg["id"],
+        {
+            "session_id": session.get("id"),
+            "item_id": item_id,
+            "episode_id": episode_id,
+            "title": session.get("displayTitle") or "Untitled",
+            "author": session.get("displayAuthor") or "",
+            "duration": float(session.get("duration") or 0),
+            "current_time": float(session.get("currentTime") or 0),
+            "cover_url": sign_cover_url(secret, item_id, ctx.ha_user_id),
+            "chapters": chapters,
+            "tracks": tracks,
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/sync",
+        vol.Required("item_id"): str,
+        vol.Optional("episode_id"): vol.Any(str, None),
+        vol.Optional("session_id"): vol.Any(str, None),
+        vol.Required("current_time"): vol.Coerce(float),
+        vol.Required("duration"): vol.Coerce(float),
+        vol.Optional("time_listened", default=0.0): vol.Coerce(float),
+        vol.Optional("is_finished"): vol.Any(bool, None),
+    }
+)
+@websocket_api.async_response
+async def ws_sync(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Sync playback progress to Audiobookshelf as the logged-in user."""
+    ctx = _require_context(hass, connection, msg["id"])
+    if ctx is None:
+        return
+
+    item_id = msg["item_id"]
+    episode_id = msg.get("episode_id")
+    session_id = msg.get("session_id")
+    current_time = max(0.0, float(msg["current_time"]))
+    duration = max(0.0, float(msg["duration"]))
+    time_listened = max(0.0, float(msg.get("time_listened") or 0.0))
+
+    try:
+        if session_id:
+            try:
+                await abs_request(
+                    hass,
+                    ctx,
+                    "POST",
+                    f"/api/session/{session_id}/sync",
+                    json_body={
+                        "currentTime": current_time,
+                        "duration": duration,
+                        "timeListened": time_listened,
+                    },
+                )
+            except AbsApiError as err:
+                if err.status != 404:
+                    raise
+
+        progress = min(1.0, current_time / duration) if duration > 0 else 0.0
+        prog_path = (
+            f"/api/me/progress/{item_id}/{episode_id}"
+            if episode_id
+            else f"/api/me/progress/{item_id}"
+        )
+        prog_body: dict[str, Any] = {
+            "currentTime": current_time,
+            "duration": duration,
+            "progress": progress,
+        }
+        if msg.get("is_finished") is not None:
+            prog_body["isFinished"] = bool(msg["is_finished"])
+        await abs_request(hass, ctx, "PATCH", prog_path, json_body=prog_body)
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Sync failed ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    connection.send_result(msg["id"], {"ok": True, "current_time": current_time})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/close_session",
+        vol.Required("session_id"): str,
+        vol.Optional("current_time", default=0.0): vol.Coerce(float),
+        vol.Optional("duration", default=0.0): vol.Coerce(float),
+        vol.Optional("time_listened", default=0.0): vol.Coerce(float),
+    }
+)
+@websocket_api.async_response
+async def ws_close_session(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Close an open Audiobookshelf playback session."""
+    ctx = _require_context(hass, connection, msg["id"])
+    if ctx is None:
+        return
+
+    try:
+        await abs_request(
+            hass,
+            ctx,
+            "POST",
+            f"/api/session/{msg['session_id']}/close",
+            json_body={
+                "currentTime": max(0.0, float(msg["current_time"])),
+                "duration": max(0.0, float(msg["duration"])),
+                "timeListened": max(0.0, float(msg["time_listened"])),
+            },
+        )
+    except AbsApiError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    connection.send_result(msg["id"], {"ok": True})
+
+
+class AudiobookshelfCoverProxyView(HomeAssistantView):
+    """Signed proxy for Audiobookshelf cover art."""
+
+    url = f"/api/{DOMAIN}/cover/{{item_id}}"
+    name = f"api:{DOMAIN}:cover"
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request, item_id: str) -> web.Response:
+        secret = await async_get_or_create_secret(self.hass)
+        uid = request.query.get("uid")
+        if not verify_signed_params(
+            secret, "cover", item_id, uid, request.query.get("exp"), request.query.get("sig")
+        ):
+            return web.Response(status=403, text="Invalid or expired signature")
+
+        ctx = resolve_user_context(self.hass, uid)
+        if ctx is None:
+            return web.Response(status=403, text="User not mapped")
+
+        session = async_get_clientsession(self.hass)
+        url = f"{ctx.base_url}/api/items/{item_id}/cover?width=400"
+        async with session.get(
+            url, headers={"Authorization": f"Bearer {ctx.api_key}"}
+        ) as resp:
+            if resp.status >= 400:
+                return web.Response(status=resp.status)
+            body = await resp.read()
+            return web.Response(
+                body=body,
+                status=resp.status,
+                headers={
+                    "Content-Type": resp.headers.get("Content-Type", "image/jpeg"),
+                    "Cache-Control": "private, max-age=86400",
+                },
+            )
+
+
+class AudiobookshelfStreamProxyView(HomeAssistantView):
+    """Signed Range-capable proxy for Audiobookshelf audio streams."""
+
+    url = f"/api/{DOMAIN}/stream"
+    name = f"api:{DOMAIN}:stream"
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request) -> web.StreamResponse:
+        secret = await async_get_or_create_secret(self.hass)
+        uid = request.query.get("uid")
+        content_path = request.query.get("path") or ""
+        if not content_path.startswith("/"):
+            return web.Response(status=400, text="Invalid path")
+
+        if not verify_signed_params(
+            secret, "stream", content_path, uid, request.query.get("exp"), request.query.get("sig")
+        ):
+            return web.Response(status=403, text="Invalid or expired signature")
+
+        ctx = resolve_user_context(self.hass, uid)
+        if ctx is None:
+            return web.Response(status=403, text="User not mapped")
+
+        headers: dict[str, str] = {"Authorization": f"Bearer {ctx.api_key}"}
+        if "Range" in request.headers:
+            headers["Range"] = request.headers["Range"]
+
+        session = async_get_clientsession(self.hass)
+        url = f"{ctx.base_url}{content_path}"
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=60)
+        async with session.get(url, headers=headers, timeout=timeout) as upstream:
+            resp_headers: dict[str, str] = {}
+            for hdr in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                if hdr in upstream.headers:
+                    resp_headers[hdr] = upstream.headers[hdr]
+            resp_headers.setdefault("Accept-Ranges", "bytes")
+
+            stream_resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+            await stream_resp.prepare(request)
+            try:
+                async for chunk in upstream.content.iter_chunked(65536):
+                    await stream_resp.write(chunk)
+            except (ConnectionResetError, aiohttp.ClientError):
+                pass
+            await stream_resp.write_eof()
+            return stream_resp
