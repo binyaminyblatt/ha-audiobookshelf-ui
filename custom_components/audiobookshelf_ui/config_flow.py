@@ -15,6 +15,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 
+from .api import async_fetch_abs_users
 from .const import ABS_PLUS_DOMAIN, CONF_LINKED_USERS, CONF_MAPPINGS, DOMAIN
 
 
@@ -46,7 +47,7 @@ class AudiobookshelfUIConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
-    """Manage many-to-many user mappings and manual API keys."""
+    """Manage many-to-many user mappings, legacy tokens, and manual API keys."""
 
     async def _get_ha_users(self) -> dict[str, str]:
         return {
@@ -86,40 +87,79 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
         errors: dict[str, str] = {}
         ha_users = await self._get_ha_users()
         plus_users = self._get_plus_users()
-        plus_choices = {
-            "": "Manual username & API key below",
-            **{k: f"{v} (from Audiobookshelf Plus)" for k, v in plus_users.items()},
-        }
+        try:
+            abs_users = await async_fetch_abs_users(self.hass)
+        except Exception:  # noqa: BLE001
+            abs_users = {}
+
+        abs_choices: dict[str, str] = {"": "Manual username & API key below"}
+        seen_ids: set[str] = set()
+        for uid, uinfo in sorted(abs_users.items(), key=lambda kv: kv[1]["username"].lower()):
+            seen_ids.add(uid)
+            uname = uinfo["username"]
+            utype = uinfo["type"]
+            if uid in plus_users:
+                abs_choices[uid] = f"{uname} ({utype} — Audiobookshelf Plus key)"
+            elif uinfo.get("token"):
+                abs_choices[uid] = f"{uname} ({utype} — legacy token)"
+            else:
+                abs_choices[uid] = f"{uname} ({utype} — no token returned, paste key below)"
+
+        for uid, uname in plus_users.items():
+            if uid not in seen_ids:
+                abs_choices[uid] = f"{uname} (Audiobookshelf Plus key)"
 
         if user_input is not None:
             ha_user_ids = list(user_input.get("ha_user_ids") or [])
-            plus_user = (user_input.get("plus_user") or "").strip()
+            abs_user = (user_input.get("abs_user") or "").strip()
             manual_username = (user_input.get("manual_username") or "").strip()
             manual_api_key = (user_input.get("manual_api_key") or "").strip()
 
             if not ha_user_ids:
                 errors["ha_user_ids"] = "missing_ha_users"
-            elif not plus_user and (not manual_username or not manual_api_key):
-                errors["base"] = "missing_abs_source"
-            else:
+            elif abs_user:
                 mappings = list(self.config_entry.options.get(CONF_MAPPINGS) or [])
                 rule: dict[str, Any] = {
                     "id": uuid.uuid4().hex[:8],
                     "ha_user_ids": ha_user_ids,
+                    "source_abs_user_id": abs_user,
                 }
-                if plus_user:
-                    rule["source_abs_user_id"] = plus_user
-                    rule["label"] = plus_users.get(plus_user, plus_user)
-                else:
-                    rule["label"] = manual_username
+                if abs_user in plus_users:
+                    rule["label"] = plus_users[abs_user]
+                elif abs_user in abs_users and abs_users[abs_user].get("token"):
+                    rule["label"] = abs_users[abs_user]["username"]
+                    rule["api_key"] = abs_users[abs_user]["token"]
+                elif manual_api_key:
+                    rule["label"] = (
+                        abs_users.get(abs_user, {}).get("username")
+                        or manual_username
+                        or abs_user
+                    )
                     rule["api_key"] = manual_api_key
-                mappings.append(rule)
+                else:
+                    errors["base"] = "no_token_for_user"
+
+                if not errors:
+                    mappings.append(rule)
+                    return self.async_create_entry(data={CONF_MAPPINGS: mappings})
+            elif not manual_username or not manual_api_key:
+                errors["base"] = "missing_abs_source"
+            else:
+                mappings = list(self.config_entry.options.get(CONF_MAPPINGS) or [])
+                mappings.append(
+                    {
+                        "id": uuid.uuid4().hex[:8],
+                        "ha_user_ids": ha_user_ids,
+                        "label": manual_username,
+                        "api_key": manual_api_key,
+                    }
+                )
                 return self.async_create_entry(data={CONF_MAPPINGS: mappings})
 
         schema = vol.Schema(
             {
                 vol.Required("ha_user_ids"): cv.multi_select(ha_users),
-                vol.Optional("plus_user", default=""): vol.In(plus_choices),
+                vol.Optional("abs_user", default=""): vol.In(abs_choices),
                 vol.Optional("manual_username", default=""): str,
                 vol.Optional("manual_api_key", default=""): str,
             }

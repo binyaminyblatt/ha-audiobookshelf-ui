@@ -15,7 +15,7 @@
     "step": {
       "init": {
         "title": "Audiobookshelf UI User Mappings",
-        "description": "Map Audiobookshelf profiles (including manual API keys like root) to one or more Home Assistant accounts.",
+        "description": "Map Audiobookshelf profiles (via Audiobookshelf Plus keys, legacy tokens, or manual API keys) to one or more Home Assistant accounts.",
         "menu_options": {
           "add_mapping": "Add user mapping",
           "remove_mapping": "Remove user mapping"
@@ -23,10 +23,10 @@
       },
       "add_mapping": {
         "title": "Add User Mapping",
-        "description": "Select the Home Assistant user(s) that should have access, then either pick an existing Audiobookshelf Plus user or enter a manual username and API key.",
+        "description": "Select the Home Assistant user(s) that should have access, then pick an Audiobookshelf user (using their Audiobookshelf Plus key or legacy token) or enter a manual username and API key.",
         "data": {
           "ha_user_ids": "Home Assistant users",
-          "plus_user": "Audiobookshelf Plus user (optional)",
+          "abs_user": "Audiobookshelf user",
           "manual_username": "Manual Audiobookshelf username",
           "manual_api_key": "Manual Audiobookshelf API key"
         }
@@ -41,7 +41,8 @@
     },
     "error": {
       "missing_ha_users": "Select at least one Home Assistant user.",
-      "missing_abs_source": "Pick an Audiobookshelf Plus user or enter both a manual username and API key."
+      "missing_abs_source": "Pick an Audiobookshelf user or enter both a manual username and API key.",
+      "no_token_for_user": "Audiobookshelf did not return a legacy token for that user. Paste an API key in Manual Audiobookshelf API key below."
     }
   }
 }

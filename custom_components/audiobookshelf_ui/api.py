@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 import aiohttp
-from homeassistant.const import CONF_URL
+from homeassistant.const import CONF_API_KEY, CONF_URL
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
@@ -41,19 +41,50 @@ class UserContext:
     entry_id: str
 
 
-def _get_plus_base_and_users(
+def _get_plus_config(
     hass: HomeAssistant,
-) -> tuple[str, dict[str, dict[str, Any]], str]:
-    """Return (base_url, linked_users_dict, entry_id) from audiobookshelf_plus."""
+) -> tuple[str, str, dict[str, dict[str, Any]], str]:
+    """Return (base_url, admin_api_key, linked_users_dict, entry_id) from audiobookshelf_plus."""
     for entry in hass.config_entries.async_entries(ABS_PLUS_DOMAIN):
         base_url = str(entry.data.get(CONF_URL, "")).rstrip("/")
         if not base_url:
             continue
+        admin_key = str(entry.data.get(CONF_API_KEY, "") or "")
         linked_users = entry.options.get(CONF_LINKED_USERS) or {}
         if not isinstance(linked_users, dict):
             linked_users = {}
-        return base_url, linked_users, entry.entry_id
-    return "", {}, ""
+        return base_url, admin_key, linked_users, entry.entry_id
+    return "", "", {}, ""
+
+
+async def async_fetch_abs_users(hass: HomeAssistant) -> dict[str, dict[str, str]]:
+    """Fetch all Audiobookshelf users (and their legacy tokens) using the admin key."""
+    base_url, admin_key, _, _ = _get_plus_config(hass)
+    if not base_url or not admin_key:
+        return {}
+
+    session = async_get_clientsession(hass)
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+    async with session.get(
+        f"{base_url}/api/users",
+        headers={"Authorization": f"Bearer {admin_key}"},
+        timeout=timeout,
+    ) as resp:
+        if resp.status >= 400:
+            return {}
+        data = await resp.json()
+
+    users: dict[str, dict[str, str]] = {}
+    for u in (data or {}).get("users") or []:
+        if not isinstance(u, dict) or not u.get("id"):
+            continue
+        uid = str(u["id"])
+        users[uid] = {
+            "username": str(u.get("username") or uid),
+            "type": str(u.get("type") or "user"),
+            "token": str(u.get("token") or ""),
+        }
+    return users
 
 
 def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[UserContext]:
@@ -61,13 +92,13 @@ def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[U
 
     Combines:
     1. Custom many-to-many rules configured in audiobookshelf_ui options
-       (supporting multiple HA users -> 1 ABS user and manual API keys like root).
+       (supporting multiple HA users -> 1 ABS user, legacy tokens, and manual keys).
     2. Direct linked_users mappings from audiobookshelf_plus.
     """
     if not ha_user_id:
         return []
 
-    base_url, linked_users, plus_entry_id = _get_plus_base_and_users(hass)
+    base_url, _, linked_users, plus_entry_id = _get_plus_config(hass)
     if not base_url:
         return []
 
@@ -90,7 +121,7 @@ def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[U
             else:
                 api_key = str(rule.get("api_key") or "")
                 username = str(rule.get("label") or "Manual")
-                abs_id = f"manual_{rule.get('id', username)}"
+                abs_id = str(source_abs_id or f"manual_{rule.get('id', username)}")
 
             if not api_key or api_key in seen_keys:
                 continue
