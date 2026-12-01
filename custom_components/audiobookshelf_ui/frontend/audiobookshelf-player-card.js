@@ -24,6 +24,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._libraryItems = [];
     this._libraryTotal = 0;
     this._libraryPage = 0;
+    this._libraryLoadingMore = false;
+    this._libObserver = null;
+    this._renderedTab = null;
     this._searchQuery = "";
     this._searchTimer = null;
     this._podcastDetail = null;
@@ -91,6 +94,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   disconnectedCallback() {
     this._stopSyncTimer();
     this._clearSleepTimer();
+    if (this._libObserver) {
+      this._libObserver.disconnect();
+      this._libObserver = null;
+    }
   }
 
   _storageKey(haUserId) {
@@ -355,9 +362,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
   }
 
-  async _loadLibraryItems(page = 0) {
+  async _loadLibraryItems(page = 0, append = false) {
     if (!this._hass || !this._me?.mapped || !this._selectedLibraryId) return;
+    if (append && this._libraryLoadingMore) return;
     this._libraryPage = page;
+    if (append) {
+      this._libraryLoadingMore = true;
+      this._render();
+    }
     try {
       const res = await this._hass.callWS({
         type: "audiobookshelf_ui/library_items",
@@ -368,11 +380,25 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         limit: 24,
         page,
       });
-      this._libraryItems = res.items || [];
+      const fetched = res.items || [];
+      if (append) {
+        const seen = new Set(this._libraryItems.map((i) => i.id));
+        const next = [...this._libraryItems];
+        for (const it of fetched) {
+          if (!seen.has(it.id)) {
+            next.push(it);
+            seen.add(it.id);
+          }
+        }
+        this._libraryItems = next;
+      } else {
+        this._libraryItems = fetched;
+      }
       this._libraryTotal = res.total || 0;
-      this._render();
     } catch (err) {
       this._error = err?.message || "Failed to load library items.";
+    } finally {
+      this._libraryLoadingMore = false;
       this._render();
     }
   }
@@ -840,6 +866,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   _render() {
     const root = this.shadowRoot;
     if (!root) return;
+    const prevScroll = root.querySelector(".content")?.scrollTop || 0;
+    const sameTab = this._renderedTab === this._tab;
 
     const styles = `
       <style>
@@ -859,16 +887,20 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           min-height: 460px;
           background: linear-gradient(160deg, #111625 0%, #1a2236 60%, #121722 100%);
           border-radius: var(--ha-card-border-radius, 16px);
-          overflow: hidden;
+          overflow-x: clip;
           box-sizing: border-box;
         }
         .topbar {
+          position: sticky;
+          top: 0;
+          z-index: 15;
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 12px;
           padding: 12px 16px;
-          background: rgba(255,255,255,0.04);
+          background: rgba(17, 22, 37, 0.96);
+          backdrop-filter: blur(8px);
           border-bottom: 1px solid rgba(255,255,255,0.08);
           flex-wrap: wrap;
         }
@@ -1235,11 +1267,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           border: 1px solid rgba(255,255,255,0.18);
         }
         .mini-bar {
+          position: sticky;
+          bottom: 0;
+          z-index: 14;
           display: flex;
           align-items: center;
           gap: 12px;
           padding: 10px 14px;
-          background: rgba(15, 23, 42, 0.95);
+          background: rgba(15, 23, 42, 0.96);
           border-top: 1px solid rgba(255,255,255,0.12);
           cursor: pointer;
         }
@@ -1337,14 +1372,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           margin-top: 16px;
         }
         .modal-backdrop {
-          position: absolute;
+          position: fixed;
           inset: 0;
           background: rgba(5, 8, 18, 0.82);
           backdrop-filter: blur(6px);
           display: flex;
           align-items: center;
           justify-content: center;
-          z-index: 20;
+          z-index: 9999;
           padding: 16px;
         }
         .modal-card {
@@ -1564,8 +1599,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         : this._libraryItems.length
         ? `<div class="grid">${this._libraryItems.map((it, idx) => this._renderItemCard(it, "lib", idx, false)).join("")}</div>`
         : `<p style="color:#94a3b8;">No items found.</p>`;
-      const hasPrev = this._libraryPage > 0 && !this._searchQuery;
-      const hasNext = !this._searchQuery && (this._libraryPage + 1) * 24 < this._libraryTotal;
+      const hasMore = !this._searchQuery && this._libraryItems.length < this._libraryTotal;
       bodyHtml = `
         <div class="lib-bar">
           <div class="lib-pills">${pills}</div>
@@ -1573,11 +1607,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         </div>
         ${cards}
         ${
-          hasPrev || hasNext
-            ? `<div class="pager">
-                ${hasPrev ? `<button class="tab-btn" id="page-prev">← Prev</button>` : ""}
-                ${hasNext ? `<button class="tab-btn" id="page-next">Next →</button>` : ""}
-              </div>`
+          hasMore
+            ? `<div id="lib-sentinel" style="height:28px;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:13px;margin-top:10px;">${
+                this._libraryLoadingMore ? "Loading more books…" : ""
+              }</div>`
             : ""
         }
       `;
@@ -1788,6 +1821,11 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     `;
 
     this._attachListeners();
+    this._renderedTab = this._tab;
+    if (sameTab) {
+      const contentEl = root.querySelector(".content");
+      if (contentEl) contentEl.scrollTop = prevScroll;
+    }
   }
 
   _renderAuthorCard(author, idx) {
@@ -1888,12 +1926,27 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       });
     }
 
-    root.querySelector("#page-prev")?.addEventListener("click", () => {
-      this._loadLibraryItems(Math.max(0, this._libraryPage - 1));
-    });
-    root.querySelector("#page-next")?.addEventListener("click", () => {
-      this._loadLibraryItems(this._libraryPage + 1);
-    });
+    if (this._libObserver) {
+      this._libObserver.disconnect();
+      this._libObserver = null;
+    }
+    const sentinel = root.querySelector("#lib-sentinel");
+    if (sentinel && typeof IntersectionObserver !== "undefined") {
+      this._libObserver = new IntersectionObserver(
+        (entries) => {
+          if (
+            entries.some((e) => e.isIntersecting) &&
+            !this._libraryLoadingMore &&
+            !this._searchQuery &&
+            this._libraryItems.length < this._libraryTotal
+          ) {
+            this._loadLibraryItems(this._libraryPage + 1, true);
+          }
+        },
+        { rootMargin: "300px" }
+      );
+      this._libObserver.observe(sentinel);
+    }
 
     root.querySelectorAll(".author-card").forEach((card) => {
       card.addEventListener("click", () => {
