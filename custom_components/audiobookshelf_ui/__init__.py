@@ -39,7 +39,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.2"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.3"
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
@@ -702,6 +702,7 @@ async def ws_item(
         vol.Required("type"): f"{DOMAIN}/play",
         vol.Optional("abs_user_id"): vol.Any(str, None),
         vol.Optional("unlock_token"): vol.Any(str, None),
+        vol.Optional("client_id"): vol.Any(str, None),
         vol.Required("item_id"): str,
         vol.Optional("episode_id"): vol.Any(str, None),
     }
@@ -737,10 +738,16 @@ async def ws_play(
             return
 
     path = f"/api/items/{item_id}/play/{episode_id}" if episode_id else f"/api/items/{item_id}/play"
+    client_id = (msg.get("client_id") or "").strip()[:32]
+    device_id = (
+        f"ha_ui_{ctx.ha_user_id}_{ctx.abs_user_id}_{client_id}"
+        if client_id
+        else f"ha_ui_{ctx.ha_user_id}_{ctx.abs_user_id}"
+    )
     payload = {
         "deviceInfo": {
             "clientName": "Home Assistant UI",
-            "deviceId": f"ha_ui_{ctx.ha_user_id}_{ctx.abs_user_id}",
+            "deviceId": device_id,
         },
         "supportedMimeTypes": [
             "audio/mpeg",

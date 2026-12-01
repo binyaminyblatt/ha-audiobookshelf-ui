@@ -48,8 +48,22 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._listenedSinceSync = 0;
     this._syncTimer = null;
     this._handoffEntity = "";
+    this._clientId = this._getOrCreateClientId();
 
     this._bindAudioEvents();
+  }
+
+  _getOrCreateClientId() {
+    try {
+      let id = localStorage.getItem("abs_ui_client_id");
+      if (!id) {
+        id = Math.random().toString(36).slice(2, 12);
+        localStorage.setItem("abs_ui_client_id", id);
+      }
+      return id;
+    } catch {
+      return Math.random().toString(36).slice(2, 12);
+    }
   }
 
   setConfig(config) {
@@ -398,13 +412,25 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
 
     try {
-      const session = await this._hass.callWS({
+      const playPayload = {
         type: "audiobookshelf_ui/play",
         abs_user_id: this._selectedAbsUserId,
         unlock_token: this._unlockToken,
+        client_id: this._clientId,
         item_id: itemId,
         episode_id: episodeId,
-      });
+      };
+      let session;
+      try {
+        session = await this._hass.callWS(playPayload);
+      } catch (playErr) {
+        if (playErr?.code === "invalid_format") {
+          delete playPayload.client_id;
+          session = await this._hass.callWS(playPayload);
+        } else {
+          throw playErr;
+        }
+      }
       if (!session.tracks || !session.tracks.length) {
         this._error = "No playable audio tracks found for this item.";
         this._render();
