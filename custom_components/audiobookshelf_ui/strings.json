@@ -1,0 +1,14 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Audiobookshelf UI",
+        "description": "Set up the Audiobookshelf UI backend using your existing Audiobookshelf Plus user mappings."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Already configured. Only a single instance is needed.",
+      "missing_audiobookshelf_plus": "Audiobookshelf Plus must be configured first."
+    }
+  }
+}
