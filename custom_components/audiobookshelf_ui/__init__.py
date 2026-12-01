@@ -39,7 +39,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.1"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.2"
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
@@ -94,6 +94,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         websocket_api.async_register_command(hass, ws_item)
         websocket_api.async_register_command(hass, ws_play)
         websocket_api.async_register_command(hass, ws_sync)
+        websocket_api.async_register_command(hass, ws_remove_continue)
         websocket_api.async_register_command(hass, ws_close_session)
         hass.data[_WS_KEY] = True
 
@@ -877,6 +878,65 @@ async def ws_sync(
         return
 
     connection.send_result(msg["id"], {"ok": True, "current_time": current_time})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/remove_continue",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Required("item_id"): str,
+        vol.Optional("episode_id"): vol.Any(str, None),
+    }
+)
+@websocket_api.async_response
+async def ws_remove_continue(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Remove an item from the user's Continue Listening shelf."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    item_id = msg["item_id"]
+    episode_id = msg.get("episode_id")
+
+    try:
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        progress_id = None
+        for mp in (me_data or {}).get("mediaProgress") or []:
+            if not isinstance(mp, dict):
+                continue
+            if mp.get("libraryItemId") != item_id:
+                continue
+            if episode_id and mp.get("episodeId") != episode_id:
+                continue
+            if not episode_id and mp.get("episodeId"):
+                continue
+            if mp.get("id"):
+                progress_id = str(mp["id"])
+                break
+
+        if not progress_id:
+            progress_id = f"{item_id}-{episode_id}" if episode_id else item_id
+
+        await abs_request(
+            hass,
+            ctx,
+            "GET",
+            f"/api/me/progress/{progress_id}/remove-from-continue-listening",
+        )
+    except AbsApiError as err:
+        connection.send_error(
+            msg["id"], "abs_error", f"Remove from continue listening failed ({err.status}): {err}"
+        )
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    connection.send_result(msg["id"], {"ok": True})
 
 
 @websocket_api.websocket_command(

@@ -29,6 +29,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._podcastDetail = null;
     this._detailItem = null;
     this._prevTab = "home";
+    this._contextMenu = null; // { item, source }
+    this._longPressFired = false;
     this._showChapters = false;
     this._playbackRate = 1.0;
     this._sleepMode = "off"; // "off" | "15" | "30" | "60" | "chapter"
@@ -702,6 +704,113 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     `;
   }
 
+  async _setItemFinished(item, isFinished) {
+    if (!item || !this._hass) return;
+    try {
+      const dur = item.duration || 0;
+      await this._hass.callWS({
+        type: "audiobookshelf_ui/sync",
+        abs_user_id: this._selectedAbsUserId,
+        item_id: item.id,
+        episode_id: item.episode_id || null,
+        current_time: isFinished ? dur : 0,
+        duration: dur,
+        time_listened: 0,
+        is_finished: isFinished,
+      });
+      item.is_finished = isFinished;
+      item.progress = isFinished ? 1 : 0;
+      item.current_time = isFinished ? dur : 0;
+      if (this._detailItem && this._detailItem.id === item.id) {
+        this._detailItem.is_finished = isFinished;
+        this._detailItem.progress = item.progress;
+        this._detailItem.current_time = item.current_time;
+      }
+      this._render();
+      this._loadHomeData();
+    } catch (err) {
+      this._error = err?.message || "Failed to update played status.";
+      this._render();
+    }
+  }
+
+  async _removeFromContinueListening(item) {
+    if (!item || !this._hass) return;
+    try {
+      await this._hass.callWS({
+        type: "audiobookshelf_ui/remove_continue",
+        abs_user_id: this._selectedAbsUserId,
+        item_id: item.id,
+        episode_id: item.episode_id || null,
+      });
+      this._continueItems = this._continueItems.filter(
+        (c) => !(c.id === item.id && (c.episode_id || null) === (item.episode_id || null))
+      );
+      this._render();
+      this._loadHomeData();
+    } catch (err) {
+      if (err?.code === "unknown_command") {
+        this._error =
+          "Restart Home Assistant once to enable 'Remove from Continue Listening'.";
+      } else {
+        this._error = err?.message || "Failed to remove from Continue Listening.";
+      }
+      this._render();
+    }
+  }
+
+  _renderContextMenu() {
+    if (!this._contextMenu?.item) return "";
+    const { item, source } = this._contextMenu;
+    const pct = Math.min(100, Math.max(0, Math.round((item.progress || 0) * 100)));
+    const showPlayLabel =
+      item.progress > 0 && !item.is_finished ? "▶ Resume" : "▶ Play";
+    const showMarkPlayed = !item.is_finished;
+    const showMarkUnplayed = Boolean(item.is_finished || item.progress > 0);
+    const showRemoveContinue =
+      source === "cont" || (item.progress > 0 && !item.is_finished);
+
+    return `
+      <div class="modal-backdrop" id="ctx-backdrop">
+        <div class="ctx-card" id="ctx-card">
+          <div class="ctx-header">
+            ${
+              item.cover_url
+                ? `<img class="ctx-thumb" src="${this._escape(item.cover_url)}" alt="" />`
+                : `<div class="ctx-thumb"></div>`
+            }
+            <div class="ctx-meta">
+              <div class="ctx-title">${this._escape(item.title)}</div>
+              <div class="ctx-sub">${this._escape(
+                item.episode_title || item.author || ""
+              )}${pct > 0 ? ` · ${pct}%` : ""}</div>
+            </div>
+          </div>
+          <div class="ctx-actions">
+            <button class="ctx-btn primary" id="ctx-play">${showPlayLabel}</button>
+            <button class="ctx-btn" id="ctx-details">ℹ View Details</button>
+            ${
+              showMarkPlayed
+                ? `<button class="ctx-btn" id="ctx-mark-played">✓ Mark as Played</button>`
+                : ""
+            }
+            ${
+              showMarkUnplayed
+                ? `<button class="ctx-btn" id="ctx-mark-unplayed">↺ Mark as Unplayed</button>`
+                : ""
+            }
+            ${
+              showRemoveContinue
+                ? `<button class="ctx-btn danger" id="ctx-remove-continue">✕ Remove from Continue Listening</button>`
+                : ""
+            }
+            <button class="ctx-btn cancel" id="ctx-cancel">Cancel</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   _render() {
     const root = this.shadowRoot;
     if (!root) return;
@@ -904,6 +1013,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           display: flex;
           flex-direction: column;
           transition: transform 0.12s ease, background 0.12s ease;
+          user-select: none;
+          -webkit-user-select: none;
+          -webkit-touch-callout: none;
         }
         .book-card:active {
           transform: scale(0.98);
@@ -918,6 +1030,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           height: 100%;
           object-fit: cover;
           display: block;
+          pointer-events: none;
+          -webkit-user-drag: none;
         }
         .prog-badge {
           position: absolute;
@@ -1254,6 +1368,86 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         .modal-actions button {
           flex: 1;
         }
+        .ctx-card {
+          width: 100%;
+          max-width: 360px;
+          background: #1e293b;
+          border: 1px solid rgba(255,255,255,0.16);
+          border-radius: 16px;
+          padding: 16px;
+          box-shadow: 0 20px 44px rgba(0,0,0,0.55);
+        }
+        .ctx-header {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          margin-bottom: 14px;
+          text-align: left;
+        }
+        .ctx-thumb {
+          width: 52px;
+          height: 52px;
+          border-radius: 8px;
+          object-fit: cover;
+          background: #0d111c;
+          flex-shrink: 0;
+        }
+        .ctx-meta {
+          min-width: 0;
+          flex: 1;
+        }
+        .ctx-title {
+          font-size: 15px;
+          font-weight: 700;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .ctx-sub {
+          font-size: 12px;
+          color: #94a3b8;
+          margin-top: 2px;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .ctx-actions {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .ctx-btn {
+          width: 100%;
+          padding: 12px 14px;
+          border-radius: 10px;
+          border: 1px solid rgba(255,255,255,0.12);
+          background: rgba(255,255,255,0.08);
+          color: #f8fafc;
+          font-size: 14px;
+          font-weight: 600;
+          text-align: left;
+          cursor: pointer;
+        }
+        .ctx-btn:active {
+          transform: scale(0.99);
+        }
+        .ctx-btn.primary {
+          background: rgba(56, 189, 248, 0.22);
+          border-color: rgba(56, 189, 248, 0.55);
+          color: #e0f2fe;
+        }
+        .ctx-btn.danger {
+          background: rgba(239, 68, 68, 0.14);
+          border-color: rgba(239, 68, 68, 0.4);
+          color: #fecaca;
+        }
+        .ctx-btn.cancel {
+          background: transparent;
+          border-color: rgba(255,255,255,0.1);
+          color: #94a3b8;
+          text-align: center;
+          margin-top: 4px;
+        }
       </style>
     `;
 
@@ -1563,6 +1757,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         </div>
         ${miniBar}
         ${this._renderPinModal()}
+        ${this._renderContextMenu()}
       </div>
     `;
 
@@ -1685,20 +1880,111 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       });
     });
 
+    const resolveCardItem = (card) => {
+      const src = card.getAttribute("data-source") || "";
+      const idx = Number(card.getAttribute("data-idx"));
+      let item = null;
+      if (src === "cont") item = this._continueItems[idx];
+      else if (src.startsWith("shelf:")) {
+        const sIdx = Number(src.split(":")[1]);
+        item = this._homeShelves?.[sIdx]?.entities?.[idx] || null;
+      } else {
+        item = this._libraryItems[idx];
+      }
+      return { item, src };
+    };
+
     root.querySelectorAll(".book-card:not(.author-card)").forEach((card) => {
-      card.addEventListener("click", () => {
-        const src = card.getAttribute("data-source") || "";
-        const idx = Number(card.getAttribute("data-idx"));
-        let item = null;
-        if (src === "cont") item = this._continueItems[idx];
-        else if (src.startsWith("shelf:")) {
-          const sIdx = Number(src.split(":")[1]);
-          item = this._homeShelves?.[sIdx]?.entities?.[idx] || null;
-        } else {
-          item = this._libraryItems[idx];
+      let pressTimer = null;
+      let startX = 0;
+      let startY = 0;
+
+      const clearPress = () => {
+        if (pressTimer) {
+          clearTimeout(pressTimer);
+          pressTimer = null;
         }
+      };
+
+      card.addEventListener("pointerdown", (e) => {
+        if (e.button && e.button !== 0) return;
+        this._longPressFired = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        clearPress();
+        pressTimer = setTimeout(() => {
+          pressTimer = null;
+          const { item, src } = resolveCardItem(card);
+          if (!item) return;
+          this._longPressFired = true;
+          this._contextMenu = { item, source: src };
+          this._render();
+        }, 480);
+      });
+
+      card.addEventListener("pointermove", (e) => {
+        if (!pressTimer) return;
+        if (Math.hypot(e.clientX - startX, e.clientY - startY) > 10) {
+          clearPress();
+        }
+      });
+
+      card.addEventListener("pointerup", clearPress);
+      card.addEventListener("pointercancel", clearPress);
+
+      card.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        clearPress();
+        const { item, src } = resolveCardItem(card);
+        if (!item) return;
+        this._contextMenu = { item, source: src };
+        this._render();
+      });
+
+      card.addEventListener("click", () => {
+        if (this._longPressFired) {
+          this._longPressFired = false;
+          return;
+        }
+        const { item } = resolveCardItem(card);
         if (item) this._openItemOrPlay(item);
       });
+    });
+
+    root.querySelector("#ctx-backdrop")?.addEventListener("click", (e) => {
+      if (e.target.id === "ctx-backdrop") {
+        this._contextMenu = null;
+        this._render();
+      }
+    });
+    root.querySelector("#ctx-cancel")?.addEventListener("click", () => {
+      this._contextMenu = null;
+      this._render();
+    });
+    root.querySelector("#ctx-play")?.addEventListener("click", () => {
+      const item = this._contextMenu?.item;
+      this._contextMenu = null;
+      if (item) this._startPlayback(item.id, item.episode_id || null);
+    });
+    root.querySelector("#ctx-details")?.addEventListener("click", () => {
+      const item = this._contextMenu?.item;
+      this._contextMenu = null;
+      if (item) this._openItemOrPlay(item);
+    });
+    root.querySelector("#ctx-mark-played")?.addEventListener("click", () => {
+      const item = this._contextMenu?.item;
+      this._contextMenu = null;
+      if (item) this._setItemFinished(item, true);
+    });
+    root.querySelector("#ctx-mark-unplayed")?.addEventListener("click", () => {
+      const item = this._contextMenu?.item;
+      this._contextMenu = null;
+      if (item) this._setItemFinished(item, false);
+    });
+    root.querySelector("#ctx-remove-continue")?.addEventListener("click", () => {
+      const item = this._contextMenu?.item;
+      this._contextMenu = null;
+      if (item) this._removeFromContinueListening(item);
     });
 
     root.querySelector("#detail-back")?.addEventListener("click", () => {
@@ -1712,34 +1998,12 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       }
     });
 
-    const markDetail = async (isFinished) => {
-      const it = this._detailItem;
-      if (!it || !this._hass) return;
-      try {
-        const dur = it.duration || 0;
-        await this._hass.callWS({
-          type: "audiobookshelf_ui/sync",
-          abs_user_id: this._selectedAbsUserId,
-          item_id: it.id,
-          episode_id: it.episode_id || null,
-          current_time: isFinished ? dur : 0,
-          duration: dur,
-          time_listened: 0,
-          is_finished: isFinished,
-        });
-        it.is_finished = isFinished;
-        it.progress = isFinished ? 1 : 0;
-        it.current_time = isFinished ? dur : 0;
-        this._render();
-        this._loadHomeData();
-      } catch (err) {
-        this._error = err?.message || "Failed to update played status.";
-        this._render();
-      }
-    };
-
-    root.querySelector("#detail-mark-played")?.addEventListener("click", () => markDetail(true));
-    root.querySelector("#detail-mark-unplayed")?.addEventListener("click", () => markDetail(false));
+    root.querySelector("#detail-mark-played")?.addEventListener("click", () => {
+      if (this._detailItem) this._setItemFinished(this._detailItem, true);
+    });
+    root.querySelector("#detail-mark-unplayed")?.addEventListener("click", () => {
+      if (this._detailItem) this._setItemFinished(this._detailItem, false);
+    });
 
     root.querySelectorAll("[data-detail-chap]").forEach((row) => {
       row.addEventListener("click", () => {
