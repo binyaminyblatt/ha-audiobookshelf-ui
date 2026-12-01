@@ -39,7 +39,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.0"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.1"
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:

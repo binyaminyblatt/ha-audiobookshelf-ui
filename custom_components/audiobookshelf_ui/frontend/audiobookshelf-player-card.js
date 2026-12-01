@@ -1387,9 +1387,21 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const playBtnHtml =
         it.media_type === "podcast" && eps.length
           ? ""
-          : `<button class="ctrl-btn primary" id="detail-play-btn">${
-              pct > 0 && !it.is_finished ? "▶ Resume" : "▶ Play"
-            }</button>`;
+          : `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+              <button class="ctrl-btn primary" id="detail-play-btn">${
+                pct > 0 && !it.is_finished ? "▶ Resume" : "▶ Play"
+              }</button>
+              ${
+                !it.is_finished
+                  ? `<button class="tab-btn" id="detail-mark-played">✓ Mark as Played</button>`
+                  : ""
+              }
+              ${
+                it.is_finished || pct > 0
+                  ? `<button class="tab-btn" id="detail-mark-unplayed">↺ Mark as Unplayed</button>`
+                  : ""
+              }
+            </div>`;
 
       const epListHtml = eps.length
         ? `<h3 class="section-title">Episodes (${eps.length})</h3>
@@ -1494,7 +1506,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
                 : ""
             }
             <button class="tab-btn" id="btn-player-details">Details</button>
-            <button class="tab-btn" id="btn-mark-finished">✓ Finished</button>
+            <button class="tab-btn" id="btn-mark-finished">✓ Mark Played</button>
+            <button class="tab-btn" id="btn-mark-unplayed">↺ Mark Unplayed</button>
             ${
               players.length
                 ? `<div class="handoff-row">
@@ -1699,6 +1712,35 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       }
     });
 
+    const markDetail = async (isFinished) => {
+      const it = this._detailItem;
+      if (!it || !this._hass) return;
+      try {
+        const dur = it.duration || 0;
+        await this._hass.callWS({
+          type: "audiobookshelf_ui/sync",
+          abs_user_id: this._selectedAbsUserId,
+          item_id: it.id,
+          episode_id: it.episode_id || null,
+          current_time: isFinished ? dur : 0,
+          duration: dur,
+          time_listened: 0,
+          is_finished: isFinished,
+        });
+        it.is_finished = isFinished;
+        it.progress = isFinished ? 1 : 0;
+        it.current_time = isFinished ? dur : 0;
+        this._render();
+        this._loadHomeData();
+      } catch (err) {
+        this._error = err?.message || "Failed to update played status.";
+        this._render();
+      }
+    };
+
+    root.querySelector("#detail-mark-played")?.addEventListener("click", () => markDetail(true));
+    root.querySelector("#detail-mark-unplayed")?.addEventListener("click", () => markDetail(false));
+
     root.querySelectorAll("[data-detail-chap]").forEach((row) => {
       row.addEventListener("click", () => {
         const idx = Number(row.getAttribute("data-detail-chap"));
@@ -1729,7 +1771,16 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     root.querySelector("#btn-mark-finished")?.addEventListener("click", async () => {
       if (!this._session) return;
       if (this._isPlaying) this._audio.pause();
+      this._globalTime = this._session.duration || this._globalTime;
       await this._syncProgress(true);
+      this._tab = "home";
+      await this._loadHomeData();
+    });
+    root.querySelector("#btn-mark-unplayed")?.addEventListener("click", async () => {
+      if (!this._session) return;
+      if (this._isPlaying) this._audio.pause();
+      this._globalTime = 0;
+      await this._syncProgress(false);
       this._tab = "home";
       await this._loadHomeData();
     });
