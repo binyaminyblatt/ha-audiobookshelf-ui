@@ -1,0 +1,1004 @@
+/* Audiobookshelf Player Card for Home Assistant (View Assist / Echo Show & Lovelace) */
+
+class AudiobookshelfPlayerCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hass = null;
+    this._config = {};
+    this._initialized = false;
+    this._loading = true;
+    this._error = null;
+    this._me = null;
+    this._tab = "home"; // "home" | "library" | "player" | "episodes"
+    this._continueItems = [];
+    this._selectedLibraryId = null;
+    this._libraryItems = [];
+    this._libraryTotal = 0;
+    this._libraryPage = 0;
+    this._searchQuery = "";
+    this._searchTimer = null;
+    this._podcastDetail = null;
+
+    // Playback state
+    this._audio = new Audio();
+    this._audio.preload = "auto";
+    this._session = null;
+    this._trackIndex = 0;
+    this._globalTime = 0;
+    this._isPlaying = false;
+    this._lastSyncWall = 0;
+    this._listenedSinceSync = 0;
+    this._syncTimer = null;
+    this._handoffEntity = "";
+
+    this._bindAudioEvents();
+  }
+
+  setConfig(config) {
+    this._config = config || {};
+    this._render();
+  }
+
+  getCardSize() {
+    return 6;
+  }
+
+  set hass(hass) {
+    const prevUserId = this._hass?.user?.id;
+    this._hass = hass;
+    const newUserId = hass?.user?.id;
+
+    if (!this._initialized || (newUserId && newUserId !== prevUserId)) {
+      this._initialized = true;
+      this._bootstrap();
+    }
+  }
+
+  disconnectedCallback() {
+    this._stopSyncTimer();
+  }
+
+  _bindAudioEvents() {
+    this._audio.addEventListener("play", () => {
+      this._isPlaying = true;
+      this._lastSyncWall = Date.now();
+      this._startSyncTimer();
+      this._updatePlayerDom();
+    });
+
+    this._audio.addEventListener("pause", () => {
+      this._isPlaying = false;
+      this._accumulateListened();
+      this._stopSyncTimer();
+      this._syncProgress();
+      this._updatePlayerDom();
+    });
+
+    this._audio.addEventListener("timeupdate", () => {
+      if (!this._session) return;
+      const track = this._session.tracks[this._trackIndex];
+      if (!track) return;
+      this._globalTime = track.start_offset + (this._audio.currentTime || 0);
+      this._updatePlayerDom();
+    });
+
+    this._audio.addEventListener("ended", () => {
+      if (!this._session) return;
+      if (this._trackIndex + 1 < this._session.tracks.length) {
+        this._trackIndex += 1;
+        const nextTrack = this._session.tracks[this._trackIndex];
+        this._audio.src = nextTrack.stream_url;
+        this._audio.currentTime = 0;
+        this._audio.play().catch(() => {});
+      } else {
+        this._isPlaying = false;
+        this._globalTime = this._session.duration || this._globalTime;
+        this._stopSyncTimer();
+        this._syncProgress(true);
+        this._updatePlayerDom();
+      }
+    });
+
+    this._audio.addEventListener("error", () => {
+      this._isPlaying = false;
+      this._stopSyncTimer();
+      this._updatePlayerDom();
+    });
+  }
+
+  _accumulateListened() {
+    if (this._lastSyncWall > 0) {
+      const elapsed = (Date.now() - this._lastSyncWall) / 1000;
+      if (elapsed > 0 && elapsed < 120) {
+        this._listenedSinceSync += elapsed;
+      }
+    }
+    this._lastSyncWall = Date.now();
+  }
+
+  _startSyncTimer() {
+    this._stopSyncTimer();
+    this._syncTimer = setInterval(() => {
+      if (this._isPlaying && this._session) {
+        this._accumulateListened();
+        this._syncProgress();
+      }
+    }, 15000);
+  }
+
+  _stopSyncTimer() {
+    if (this._syncTimer) {
+      clearInterval(this._syncTimer);
+      this._syncTimer = null;
+    }
+  }
+
+  async _bootstrap() {
+    if (!this._hass) return;
+    this._loading = true;
+    this._error = null;
+    this._render();
+
+    try {
+      const me = await this._hass.callWS({ type: "audiobookshelf_ui/me" });
+      this._me = me;
+      if (!me.mapped) {
+        this._loading = false;
+        this._render();
+        return;
+      }
+      if (me.libraries?.length && !this._selectedLibraryId) {
+        this._selectedLibraryId = me.libraries[0].id;
+      }
+      await this._loadContinueListening();
+      if (this._selectedLibraryId) {
+        this._loadLibraryItems(0);
+      }
+    } catch (err) {
+      this._error = err?.message || "Failed to connect to Audiobookshelf UI backend.";
+    } finally {
+      this._loading = false;
+      this._render();
+    }
+  }
+
+  async _loadContinueListening() {
+    if (!this._hass || !this._me?.mapped) return;
+    try {
+      const res = await this._hass.callWS({ type: "audiobookshelf_ui/continue_listening" });
+      this._continueItems = res.items || [];
+      this._render();
+    } catch (err) {
+      this._error = err?.message || "Failed to load Continue Listening.";
+      this._render();
+    }
+  }
+
+  async _loadLibraryItems(page = 0) {
+    if (!this._hass || !this._me?.mapped || !this._selectedLibraryId) return;
+    this._libraryPage = page;
+    try {
+      const res = await this._hass.callWS({
+        type: "audiobookshelf_ui/library_items",
+        library_id: this._selectedLibraryId,
+        search: this._searchQuery,
+        limit: 24,
+        page,
+      });
+      this._libraryItems = res.items || [];
+      this._libraryTotal = res.total || 0;
+      this._render();
+    } catch (err) {
+      this._error = err?.message || "Failed to load library items.";
+      this._render();
+    }
+  }
+
+  async _openItemOrPlay(item) {
+    if (item.media_type === "podcast" && !item.episode_id) {
+      try {
+        const res = await this._hass.callWS({
+          type: "audiobookshelf_ui/item",
+          item_id: item.id,
+        });
+        this._podcastDetail = res.item;
+        this._tab = "episodes";
+        this._render();
+      } catch (err) {
+        this._error = err?.message || "Failed to load podcast episodes.";
+        this._render();
+      }
+      return;
+    }
+    await this._startPlayback(item.id, item.episode_id || null);
+  }
+
+  async _startPlayback(itemId, episodeId = null) {
+    if (!this._hass) return;
+    if (this._session) {
+      await this._syncProgress();
+      if (this._session.session_id) {
+        this._hass.callWS({
+          type: "audiobookshelf_ui/close_session",
+          session_id: this._session.session_id,
+          current_time: this._globalTime,
+          duration: this._session.duration || 0,
+          time_listened: this._listenedSinceSync,
+        }).catch(() => {});
+      }
+    }
+
+    try {
+      const session = await this._hass.callWS({
+        type: "audiobookshelf_ui/play",
+        item_id: itemId,
+        episode_id: episodeId,
+      });
+      if (!session.tracks || !session.tracks.length) {
+        this._error = "No playable audio tracks found for this item.";
+        this._render();
+        return;
+      }
+      this._session = session;
+      this._listenedSinceSync = 0;
+      this._lastSyncWall = Date.now();
+      this._tab = "player";
+      this._seekGlobal(session.current_time || 0, true);
+      this._render();
+    } catch (err) {
+      this._error = err?.message || "Failed to start playback.";
+      this._render();
+    }
+  }
+
+  _seekGlobal(targetSeconds, autoplay = false) {
+    if (!this._session || !this._session.tracks.length) return;
+    const maxDur = this._session.duration || 0;
+    const clamped = Math.max(0, maxDur > 0 ? Math.min(targetSeconds, maxDur - 0.5) : targetSeconds);
+    const tracks = this._session.tracks;
+    let idx = tracks.findIndex(
+      (t) => clamped >= t.start_offset && clamped < t.start_offset + t.duration
+    );
+    if (idx === -1) idx = tracks.length - 1;
+
+    const track = tracks[idx];
+    const localOffset = Math.max(0, clamped - track.start_offset);
+    const trackChanged = idx !== this._trackIndex || !this._audio.src;
+    this._trackIndex = idx;
+    this._globalTime = clamped;
+
+    const applySeek = () => {
+      try {
+        this._audio.currentTime = localOffset;
+      } catch {
+        // Ignore if metadata not ready yet
+      }
+      if (autoplay || this._isPlaying) {
+        this._audio.play().catch(() => {});
+      }
+      this._updatePlayerDom();
+    };
+
+    if (trackChanged) {
+      this._audio.src = track.stream_url;
+      this._audio.addEventListener("loadedmetadata", applySeek, { once: true });
+      this._audio.load();
+    } else {
+      applySeek();
+    }
+  }
+
+  _togglePlay() {
+    if (!this._session) return;
+    if (this._isPlaying) {
+      this._audio.pause();
+    } else {
+      this._audio.play().catch(() => {});
+    }
+  }
+
+  _skip(deltaSeconds) {
+    if (!this._session) return;
+    this._accumulateListened();
+    this._seekGlobal(this._globalTime + deltaSeconds, this._isPlaying);
+    this._syncProgress();
+  }
+
+  async _syncProgress(isFinished = null) {
+    if (!this._hass || !this._session) return;
+    const timeListened = this._listenedSinceSync;
+    this._listenedSinceSync = 0;
+    try {
+      await this._hass.callWS({
+        type: "audiobookshelf_ui/sync",
+        item_id: this._session.item_id,
+        episode_id: this._session.episode_id || null,
+        session_id: this._session.session_id || null,
+        current_time: this._globalTime,
+        duration: this._session.duration || 0,
+        time_listened: timeListened,
+        is_finished: isFinished,
+      });
+    } catch {
+      // Non-fatal; will retry on next sync
+    }
+  }
+
+  async _handoffToSpeaker() {
+    if (!this._hass || !this._handoffEntity) return;
+    try {
+      await this._syncProgress();
+      if (this._isPlaying) this._audio.pause();
+      await this._hass.callService("audiobookshelf_plus", "continue_listening", {
+        entity_id: this._handoffEntity,
+        user: this._me?.abs_username,
+        seek: true,
+      });
+    } catch (err) {
+      this._error = err?.message || "Speaker handoff failed.";
+      this._render();
+    }
+  }
+
+  _fmtTime(sec) {
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    const s = Math.floor(sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+  }
+
+  _currentChapterTitle() {
+    if (!this._session?.chapters?.length) return "";
+    const ch = this._session.chapters.find(
+      (c) => this._globalTime >= c.start && this._globalTime < c.end
+    );
+    return ch?.title || "";
+  }
+
+  _updatePlayerDom() {
+    const root = this.shadowRoot;
+    if (!root || !this._session) return;
+    const dur = this._session.duration || 0;
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (this._globalTime / dur) * 100)) : 0;
+
+    const range = root.querySelector("#seek-range");
+    if (range) range.value = String(pct);
+    const elapsedEl = root.querySelector("#time-elapsed");
+    if (elapsedEl) elapsedEl.textContent = this._fmtTime(this._globalTime);
+    const totalEl = root.querySelector("#time-total");
+    if (totalEl) totalEl.textContent = this._fmtTime(dur);
+    const chapEl = root.querySelector("#chapter-title");
+    if (chapEl) chapEl.textContent = this._currentChapterTitle();
+    const playBtn = root.querySelector("#btn-play-toggle");
+    if (playBtn) playBtn.textContent = this._isPlaying ? "⏸ Pause" : "▶ Play";
+    const miniPlay = root.querySelector("#mini-play-toggle");
+    if (miniPlay) miniPlay.textContent = this._isPlaying ? "⏸" : "▶";
+  }
+
+  _escape(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  _mediaPlayers() {
+    if (!this._hass?.states) return [];
+    return Object.keys(this._hass.states)
+      .filter((id) => id.startsWith("media_player.") && !id.startsWith("media_player.audiobookshelf_plus_"))
+      .sort()
+      .map((id) => ({
+        id,
+        name: this._hass.states[id]?.attributes?.friendly_name || id,
+      }));
+  }
+
+  _render() {
+    const root = this.shadowRoot;
+    if (!root) return;
+
+    const styles = `
+      <style>
+        :host {
+          display: block;
+          height: 100%;
+          width: 100%;
+          box-sizing: border-box;
+          font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
+          color: #f4f5f7;
+        }
+        .shell {
+          display: flex;
+          flex-direction: column;
+          height: 100%;
+          min-height: 460px;
+          background: linear-gradient(160deg, #111625 0%, #1a2236 60%, #121722 100%);
+          border-radius: var(--ha-card-border-radius, 16px);
+          overflow: hidden;
+          box-sizing: border-box;
+        }
+        .topbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 12px 16px;
+          background: rgba(255,255,255,0.04);
+          border-bottom: 1px solid rgba(255,255,255,0.08);
+          flex-wrap: wrap;
+        }
+        .brand {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          font-weight: 600;
+          font-size: 16px;
+        }
+        .user-pill {
+          font-size: 12px;
+          padding: 4px 10px;
+          border-radius: 999px;
+          background: rgba(99, 179, 237, 0.16);
+          color: #90cdf4;
+          border: 1px solid rgba(99, 179, 237, 0.35);
+        }
+        .tabs {
+          display: flex;
+          gap: 8px;
+        }
+        .tab-btn {
+          background: rgba(255,255,255,0.07);
+          color: #d6dce5;
+          border: 1px solid transparent;
+          border-radius: 10px;
+          padding: 8px 14px;
+          font-size: 14px;
+          font-weight: 500;
+          cursor: pointer;
+        }
+        .tab-btn.active {
+          background: #3b82f6;
+          color: #fff;
+        }
+        .content {
+          flex: 1 1 auto;
+          overflow-y: auto;
+          padding: 16px;
+        }
+        .notice-box {
+          max-width: 560px;
+          margin: 40px auto;
+          padding: 24px;
+          border-radius: 14px;
+          background: rgba(239, 68, 68, 0.12);
+          border: 1px solid rgba(239, 68, 68, 0.4);
+          text-align: center;
+          line-height: 1.5;
+        }
+        .notice-box h2 {
+          margin: 0 0 10px;
+          color: #fca5a5;
+          font-size: 20px;
+        }
+        .error-banner {
+          margin-bottom: 12px;
+          padding: 10px 14px;
+          border-radius: 10px;
+          background: rgba(239, 68, 68, 0.16);
+          border: 1px solid rgba(239, 68, 68, 0.4);
+          color: #fecaca;
+          font-size: 13px;
+        }
+        .lib-bar {
+          display: flex;
+          gap: 10px;
+          align-items: center;
+          flex-wrap: wrap;
+          margin-bottom: 14px;
+        }
+        .lib-pills {
+          display: flex;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .lib-pill {
+          padding: 7px 13px;
+          border-radius: 999px;
+          background: rgba(255,255,255,0.08);
+          color: #e2e8f0;
+          border: 1px solid rgba(255,255,255,0.12);
+          cursor: pointer;
+          font-size: 13px;
+        }
+        .lib-pill.active {
+          background: #2563eb;
+          border-color: #60a5fa;
+          color: #fff;
+        }
+        .search-input {
+          flex: 1 1 200px;
+          min-width: 160px;
+          padding: 9px 12px;
+          border-radius: 10px;
+          border: 1px solid rgba(255,255,255,0.18);
+          background: rgba(0,0,0,0.28);
+          color: #fff;
+          font-size: 14px;
+        }
+        .grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+          gap: 14px;
+        }
+        .book-card {
+          background: rgba(255,255,255,0.05);
+          border: 1px solid rgba(255,255,255,0.08);
+          border-radius: 12px;
+          overflow: hidden;
+          cursor: pointer;
+          display: flex;
+          flex-direction: column;
+          transition: transform 0.12s ease, background 0.12s ease;
+        }
+        .book-card:active {
+          transform: scale(0.98);
+        }
+        .cover-wrap {
+          position: relative;
+          aspect-ratio: 1 / 1;
+          background: #0d111c;
+        }
+        .cover-wrap img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          display: block;
+        }
+        .prog-bar {
+          position: absolute;
+          left: 0;
+          right: 0;
+          bottom: 0;
+          height: 5px;
+          background: rgba(0,0,0,0.6);
+        }
+        .prog-fill {
+          height: 100%;
+          background: #38bdf8;
+        }
+        .book-meta {
+          padding: 10px;
+        }
+        .book-title {
+          font-size: 14px;
+          font-weight: 600;
+          line-height: 1.25;
+          display: -webkit-box;
+          -webkit-line-clamp: 2;
+          -webkit-box-orient: vertical;
+          overflow: hidden;
+        }
+        .book-author {
+          margin-top: 4px;
+          font-size: 12px;
+          color: #94a3b8;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .player-wrap {
+          max-width: 680px;
+          margin: 0 auto;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 14px;
+          text-align: center;
+        }
+        .player-cover {
+          width: min(210px, 38vh);
+          height: min(210px, 38vh);
+          border-radius: 14px;
+          object-fit: cover;
+          box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+        }
+        .player-title {
+          font-size: 20px;
+          font-weight: 700;
+        }
+        .player-sub {
+          font-size: 14px;
+          color: #94a3b8;
+        }
+        .chapter-label {
+          font-size: 13px;
+          color: #7dd3fc;
+          min-height: 18px;
+        }
+        .seek-box {
+          width: 100%;
+        }
+        .seek-box input[type="range"] {
+          width: 100%;
+          accent-color: #38bdf8;
+          height: 8px;
+          cursor: pointer;
+        }
+        .time-row {
+          display: flex;
+          justify-content: space-between;
+          font-size: 12px;
+          color: #cbd5e1;
+          margin-top: 4px;
+          font-variant-numeric: tabular-nums;
+        }
+        .controls {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 10px;
+          flex-wrap: wrap;
+        }
+        .ctrl-btn {
+          background: rgba(255,255,255,0.1);
+          color: #fff;
+          border: 1px solid rgba(255,255,255,0.15);
+          border-radius: 12px;
+          padding: 12px 16px;
+          font-size: 15px;
+          font-weight: 600;
+          cursor: pointer;
+          min-width: 64px;
+        }
+        .ctrl-btn.primary {
+          background: #3b82f6;
+          border-color: #60a5fa;
+          padding: 14px 26px;
+          font-size: 17px;
+        }
+        .handoff-row {
+          display: flex;
+          gap: 8px;
+          align-items: center;
+          justify-content: center;
+          flex-wrap: wrap;
+          margin-top: 6px;
+        }
+        .handoff-row select {
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: rgba(0,0,0,0.35);
+          color: #fff;
+          border: 1px solid rgba(255,255,255,0.18);
+        }
+        .mini-bar {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          padding: 10px 14px;
+          background: rgba(15, 23, 42, 0.95);
+          border-top: 1px solid rgba(255,255,255,0.12);
+          cursor: pointer;
+        }
+        .mini-bar img {
+          width: 44px;
+          height: 44px;
+          border-radius: 8px;
+          object-fit: cover;
+        }
+        .mini-info {
+          flex: 1;
+          min-width: 0;
+        }
+        .mini-title {
+          font-size: 14px;
+          font-weight: 600;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .ep-list {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .ep-row {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          padding: 12px 14px;
+          border-radius: 10px;
+          background: rgba(255,255,255,0.06);
+          cursor: pointer;
+        }
+        .pager {
+          display: flex;
+          justify-content: center;
+          gap: 10px;
+          margin-top: 16px;
+        }
+      </style>
+    `;
+
+    if (this._loading) {
+      root.innerHTML = `${styles}<div class="shell"><div class="content"><div class="notice-box" style="background:rgba(255,255,255,0.05);border-color:rgba(255,255,255,0.12);">Loading Audiobookshelf…</div></div></div>`;
+      return;
+    }
+
+    if (this._me && !this._me.mapped) {
+      root.innerHTML = `
+        ${styles}
+        <div class="shell">
+          <div class="content">
+            <div class="notice-box">
+              <h2>User Not Mapped</h2>
+              <p>
+                Signed in as Home Assistant user <strong>${this._escape(this._me.ha_user_name)}</strong>,
+                which is not mapped to an Audiobookshelf account.
+              </p>
+              <p>
+                Please open <strong>Settings → Devices &amp; Services → Audiobookshelf Plus → Configure</strong>
+                and map this user.
+              </p>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const errorHtml = this._error
+      ? `<div class="error-banner">${this._escape(this._error)}</div>`
+      : "";
+
+    let bodyHtml = "";
+
+    if (this._tab === "home") {
+      const cards = this._continueItems.length
+        ? `<div class="grid">${this._continueItems.map((it, idx) => this._renderItemCard(it, "cont", idx)).join("")}</div>`
+        : `<p style="color:#94a3b8;">Nothing in progress right now. Switch to <strong>Libraries</strong> to find a book to play.</p>`;
+      bodyHtml = `
+        <h3 style="margin:0 0 12px;font-size:16px;">Continue Listening</h3>
+        ${cards}
+      `;
+    } else if (this._tab === "library") {
+      const libs = this._me?.libraries || [];
+      const pills = libs
+        .map(
+          (l) =>
+            `<button class="lib-pill ${l.id === this._selectedLibraryId ? "active" : ""}" data-lib="${this._escape(l.id)}">${this._escape(l.name)}</button>`
+        )
+        .join("");
+      const cards = this._libraryItems.length
+        ? `<div class="grid">${this._libraryItems.map((it, idx) => this._renderItemCard(it, "lib", idx)).join("")}</div>`
+        : `<p style="color:#94a3b8;">No items found.</p>`;
+      const hasPrev = this._libraryPage > 0 && !this._searchQuery;
+      const hasNext = !this._searchQuery && (this._libraryPage + 1) * 24 < this._libraryTotal;
+      bodyHtml = `
+        <div class="lib-bar">
+          <div class="lib-pills">${pills}</div>
+          <input id="search-input" class="search-input" type="search" placeholder="Search title or author…" value="${this._escape(this._searchQuery)}" />
+        </div>
+        ${cards}
+        ${
+          hasPrev || hasNext
+            ? `<div class="pager">
+                ${hasPrev ? `<button class="tab-btn" id="page-prev">← Prev</button>` : ""}
+                ${hasNext ? `<button class="tab-btn" id="page-next">Next →</button>` : ""}
+              </div>`
+            : ""
+        }
+      `;
+    } else if (this._tab === "episodes" && this._podcastDetail) {
+      const eps = this._podcastDetail.episodes || [];
+      bodyHtml = `
+        <button class="tab-btn" id="back-to-lib" style="margin-bottom:12px;">← Back</button>
+        <h3 style="margin:0 0 12px;">${this._escape(this._podcastDetail.title)}</h3>
+        <div class="ep-list">
+          ${eps
+            .map(
+              (ep) => `
+              <div class="ep-row" data-ep="${this._escape(ep.id)}">
+                <span>${this._escape(ep.title)}</span>
+                <span style="color:#94a3b8;font-size:12px;">${this._fmtTime(ep.duration)}</span>
+              </div>`
+            )
+            .join("")}
+        </div>
+      `;
+    } else if (this._tab === "player" && this._session) {
+      const dur = this._session.duration || 0;
+      const pct = dur > 0 ? Math.min(100, Math.max(0, (this._globalTime / dur) * 100)) : 0;
+      const players = this._mediaPlayers();
+      bodyHtml = `
+        <div class="player-wrap">
+          ${this._session.cover_url ? `<img class="player-cover" src="${this._escape(this._session.cover_url)}" alt="" />` : ""}
+          <div>
+            <div class="player-title">${this._escape(this._session.title)}</div>
+            <div class="player-sub">${this._escape(this._session.author)}</div>
+            <div class="chapter-label" id="chapter-title">${this._escape(this._currentChapterTitle())}</div>
+          </div>
+          <div class="seek-box">
+            <input id="seek-range" type="range" min="0" max="100" step="0.1" value="${pct}" />
+            <div class="time-row">
+              <span id="time-elapsed">${this._fmtTime(this._globalTime)}</span>
+              <span id="time-total">${this._fmtTime(dur)}</span>
+            </div>
+          </div>
+          <div class="controls">
+            <button class="ctrl-btn" data-skip="-30">-30s</button>
+            <button class="ctrl-btn" data-skip="-10">-10s</button>
+            <button class="ctrl-btn primary" id="btn-play-toggle">${this._isPlaying ? "⏸ Pause" : "▶ Play"}</button>
+            <button class="ctrl-btn" data-skip="10">+10s</button>
+            <button class="ctrl-btn" data-skip="30">+30s</button>
+          </div>
+          ${
+            players.length
+              ? `<div class="handoff-row">
+                  <select id="handoff-select">
+                    <option value="">Hand off to speaker…</option>
+                    ${players.map((p) => `<option value="${this._escape(p.id)}" ${p.id === this._handoffEntity ? "selected" : ""}>${this._escape(p.name)}</option>`).join("")}
+                  </select>
+                  <button class="tab-btn" id="handoff-btn">Send</button>
+                </div>`
+              : ""
+          }
+        </div>
+      `;
+    }
+
+    const miniBar =
+      this._session && this._tab !== "player"
+        ? `<div class="mini-bar" id="mini-bar">
+            ${this._session.cover_url ? `<img src="${this._escape(this._session.cover_url)}" alt="" />` : ""}
+            <div class="mini-info">
+              <div class="mini-title">${this._escape(this._session.title)}</div>
+              <div class="book-author">${this._escape(this._session.author)}</div>
+            </div>
+            <button class="ctrl-btn" id="mini-play-toggle" style="min-width:48px;padding:8px 12px;">${this._isPlaying ? "⏸" : "▶"}</button>
+          </div>`
+        : "";
+
+    root.innerHTML = `
+      ${styles}
+      <div class="shell">
+        <div class="topbar">
+          <div class="brand">
+            <span>Audiobookshelf</span>
+            ${this._me?.abs_username ? `<span class="user-pill">${this._escape(this._me.abs_username)}</span>` : ""}
+          </div>
+          <div class="tabs">
+            <button class="tab-btn ${this._tab === "home" ? "active" : ""}" data-tab="home">Home</button>
+            <button class="tab-btn ${this._tab === "library" || this._tab === "episodes" ? "active" : ""}" data-tab="library">Libraries</button>
+            ${this._session ? `<button class="tab-btn ${this._tab === "player" ? "active" : ""}" data-tab="player">Playing</button>` : ""}
+          </div>
+        </div>
+        <div class="content">
+          ${errorHtml}
+          ${bodyHtml}
+        </div>
+        ${miniBar}
+      </div>
+    `;
+
+    this._attachListeners();
+  }
+
+  _renderItemCard(item, source, idx) {
+    const pct = Math.min(100, Math.max(0, Math.round((item.progress || 0) * 100)));
+    return `
+      <div class="book-card" data-source="${source}" data-idx="${idx}">
+        <div class="cover-wrap">
+          ${item.cover_url ? `<img src="${this._escape(item.cover_url)}" loading="lazy" alt="" />` : ""}
+          ${pct > 0 ? `<div class="prog-bar"><div class="prog-fill" style="width:${pct}%"></div></div>` : ""}
+        </div>
+        <div class="book-meta">
+          <div class="book-title">${this._escape(item.title)}</div>
+          <div class="book-author">${this._escape(item.episode_title || item.author || "")}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  _attachListeners() {
+    const root = this.shadowRoot;
+    if (!root) return;
+
+    root.querySelectorAll("[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._tab = btn.getAttribute("data-tab");
+        if (this._tab === "home") this._loadContinueListening();
+        this._render();
+      });
+    });
+
+    root.querySelectorAll("[data-lib]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._selectedLibraryId = btn.getAttribute("data-lib");
+        this._loadLibraryItems(0);
+      });
+    });
+
+    const searchInput = root.querySelector("#search-input");
+    if (searchInput) {
+      searchInput.addEventListener("input", (e) => {
+        this._searchQuery = e.target.value;
+        clearTimeout(this._searchTimer);
+        this._searchTimer = setTimeout(() => this._loadLibraryItems(0), 350);
+      });
+    }
+
+    root.querySelector("#page-prev")?.addEventListener("click", () => {
+      this._loadLibraryItems(Math.max(0, this._libraryPage - 1));
+    });
+    root.querySelector("#page-next")?.addEventListener("click", () => {
+      this._loadLibraryItems(this._libraryPage + 1);
+    });
+
+    root.querySelectorAll(".book-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const src = card.getAttribute("data-source");
+        const idx = Number(card.getAttribute("data-idx"));
+        const item = src === "cont" ? this._continueItems[idx] : this._libraryItems[idx];
+        if (item) this._openItemOrPlay(item);
+      });
+    });
+
+    root.querySelector("#back-to-lib")?.addEventListener("click", () => {
+      this._tab = "library";
+      this._render();
+    });
+
+    root.querySelectorAll("[data-ep]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const epId = row.getAttribute("data-ep");
+        if (this._podcastDetail && epId) {
+          this._startPlayback(this._podcastDetail.id, epId);
+        }
+      });
+    });
+
+    root.querySelector("#btn-play-toggle")?.addEventListener("click", () => this._togglePlay());
+    root.querySelector("#mini-play-toggle")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this._togglePlay();
+    });
+    root.querySelector("#mini-bar")?.addEventListener("click", () => {
+      this._tab = "player";
+      this._render();
+    });
+
+    root.querySelectorAll("[data-skip]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._skip(Number(btn.getAttribute("data-skip")));
+      });
+    });
+
+    root.querySelector("#seek-range")?.addEventListener("change", (e) => {
+      if (!this._session) return;
+      const pct = Number(e.target.value) / 100;
+      this._accumulateListened();
+      this._seekGlobal(pct * (this._session.duration || 0), this._isPlaying);
+      this._syncProgress();
+    });
+
+    root.querySelector("#handoff-select")?.addEventListener("change", (e) => {
+      this._handoffEntity = e.target.value;
+    });
+    root.querySelector("#handoff-btn")?.addEventListener("click", () => this._handoffToSpeaker());
+  }
+}
+
+customElements.define("audiobookshelf-player-card", AudiobookshelfPlayerCard);
+
+window.customCards = window.customCards || [];
+window.customCards.push({
+  type: "audiobookshelf-player-card",
+  name: "Audiobookshelf Player Card",
+  description: "Per-user Audiobookshelf browser and player backed by Audiobookshelf Plus user mappings.",
+});

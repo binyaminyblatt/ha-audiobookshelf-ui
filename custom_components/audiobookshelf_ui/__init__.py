@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 import aiohttp
 from aiohttp import web
 import voluptuous as vol
 from homeassistant.components import websocket_api
-from homeassistant.components.http import HomeAssistantView
+from homeassistant.components.http import HomeAssistantView, StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -30,11 +31,47 @@ _LOGGER = logging.getLogger(__name__)
 
 _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
+_STATIC_KEY = f"{DOMAIN}_static_registered"
+_CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.1.0"
+
+
+async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
+    """Auto-register the bundled Lovelace card JS module in storage mode."""
+    lovelace = hass.data.get("lovelace")
+    resources = getattr(lovelace, "resources", None)
+    if resources is None or not hasattr(resources, "async_items"):
+        return
+
+    try:
+        if hasattr(resources, "loaded") and not resources.loaded:
+            await resources.async_load()
+        for item in resources.async_items():
+            url = item.get("url", "")
+            if url == _CARD_URL:
+                return
+            if url.startswith(_CARD_URL_BASE):
+                await resources.async_update_item(
+                    item["id"], {"res_type": "module", "url": _CARD_URL}
+                )
+                return
+        await resources.async_create_item({"res_type": "module", "url": _CARD_URL})
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not auto-register Lovelace resource: %s", err)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Audiobookshelf UI from a config entry."""
     await async_get_or_create_secret(hass)
+
+    if not hass.data.get(_STATIC_KEY):
+        frontend_dir = Path(__file__).parent / "frontend"
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig("/audiobookshelf_ui_static", str(frontend_dir), False)]
+        )
+        hass.data[_STATIC_KEY] = True
+
+    await _async_register_lovelace_resource(hass)
 
     if not hass.data.get(_VIEWS_KEY):
         hass.http.register_view(AudiobookshelfCoverProxyView(hass))
