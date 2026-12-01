@@ -10,5 +10,38 @@
       "single_instance_allowed": "Already configured. Only a single instance is needed.",
       "missing_audiobookshelf_plus": "Audiobookshelf Plus must be configured first."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Audiobookshelf UI User Mappings",
+        "description": "Map Audiobookshelf profiles (including manual API keys like root) to one or more Home Assistant accounts.",
+        "menu_options": {
+          "add_mapping": "Add user mapping",
+          "remove_mapping": "Remove user mapping"
+        }
+      },
+      "add_mapping": {
+        "title": "Add User Mapping",
+        "description": "Select the Home Assistant user(s) that should have access, then either pick an existing Audiobookshelf Plus user or enter a manual username and API key.",
+        "data": {
+          "ha_user_ids": "Home Assistant users",
+          "plus_user": "Audiobookshelf Plus user (optional)",
+          "manual_username": "Manual Audiobookshelf username",
+          "manual_api_key": "Manual Audiobookshelf API key"
+        }
+      },
+      "remove_mapping": {
+        "title": "Remove User Mapping",
+        "description": "Select mapping rules to remove.",
+        "data": {
+          "remove_ids": "Mappings to remove"
+        }
+      }
+    },
+    "error": {
+      "missing_ha_users": "Select at least one Home Assistant user.",
+      "missing_abs_source": "Pick an Audiobookshelf Plus user or enter both a manual username and API key."
+    }
   }
 }

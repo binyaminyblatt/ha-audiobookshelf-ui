@@ -19,6 +19,7 @@ from homeassistant.helpers.storage import Store
 from .const import (
     ABS_PLUS_DOMAIN,
     CONF_LINKED_USERS,
+    CONF_MAPPINGS,
     DOMAIN,
     HTTP_TIMEOUT_SECONDS,
     SIGNED_URL_TTL_SECONDS,
@@ -40,33 +41,88 @@ class UserContext:
     entry_id: str
 
 
-def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[UserContext]:
-    """Return all Audiobookshelf profiles mapped to the given Home Assistant user ID."""
-    if not ha_user_id:
-        return []
-
-    contexts: list[UserContext] = []
+def _get_plus_base_and_users(
+    hass: HomeAssistant,
+) -> tuple[str, dict[str, dict[str, Any]], str]:
+    """Return (base_url, linked_users_dict, entry_id) from audiobookshelf_plus."""
     for entry in hass.config_entries.async_entries(ABS_PLUS_DOMAIN):
         base_url = str(entry.data.get(CONF_URL, "")).rstrip("/")
         if not base_url:
             continue
         linked_users = entry.options.get(CONF_LINKED_USERS) or {}
         if not isinstance(linked_users, dict):
-            continue
-        for abs_user_id, info in linked_users.items():
-            if not isinstance(info, dict):
+            linked_users = {}
+        return base_url, linked_users, entry.entry_id
+    return "", {}, ""
+
+
+def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[UserContext]:
+    """Return all Audiobookshelf profiles mapped to the given Home Assistant user ID.
+
+    Combines:
+    1. Custom many-to-many rules configured in audiobookshelf_ui options
+       (supporting multiple HA users -> 1 ABS user and manual API keys like root).
+    2. Direct linked_users mappings from audiobookshelf_plus.
+    """
+    if not ha_user_id:
+        return []
+
+    base_url, linked_users, plus_entry_id = _get_plus_base_and_users(hass)
+    if not base_url:
+        return []
+
+    contexts: list[UserContext] = []
+    seen_keys: set[str] = set()
+
+    for ui_entry in hass.config_entries.async_entries(DOMAIN):
+        for rule in ui_entry.options.get(CONF_MAPPINGS) or []:
+            if not isinstance(rule, dict):
                 continue
-            if info.get("ha_user_id") == ha_user_id and info.get("api_key"):
-                contexts.append(
-                    UserContext(
-                        ha_user_id=ha_user_id,
-                        abs_user_id=str(abs_user_id),
-                        username=str(info.get("username") or abs_user_id),
-                        base_url=base_url,
-                        api_key=str(info["api_key"]),
-                        entry_id=entry.entry_id,
-                    )
+            if ha_user_id not in (rule.get("ha_user_ids") or []):
+                continue
+
+            source_abs_id = rule.get("source_abs_user_id")
+            if source_abs_id and source_abs_id in linked_users:
+                info = linked_users[source_abs_id]
+                api_key = str(info.get("api_key") or "")
+                username = str(info.get("username") or source_abs_id)
+                abs_id = str(source_abs_id)
+            else:
+                api_key = str(rule.get("api_key") or "")
+                username = str(rule.get("label") or "Manual")
+                abs_id = f"manual_{rule.get('id', username)}"
+
+            if not api_key or api_key in seen_keys:
+                continue
+            seen_keys.add(api_key)
+            contexts.append(
+                UserContext(
+                    ha_user_id=ha_user_id,
+                    abs_user_id=abs_id,
+                    username=username,
+                    base_url=base_url,
+                    api_key=api_key,
+                    entry_id=plus_entry_id,
                 )
+            )
+
+    for abs_user_id, info in linked_users.items():
+        if not isinstance(info, dict):
+            continue
+        api_key = str(info.get("api_key") or "")
+        if info.get("ha_user_id") == ha_user_id and api_key and api_key not in seen_keys:
+            seen_keys.add(api_key)
+            contexts.append(
+                UserContext(
+                    ha_user_id=ha_user_id,
+                    abs_user_id=str(abs_user_id),
+                    username=str(info.get("username") or abs_user_id),
+                    base_url=base_url,
+                    api_key=api_key,
+                    entry_id=plus_entry_id,
+                )
+            )
+
     return contexts
 
 
@@ -75,9 +131,8 @@ def resolve_user_context(
 ) -> UserContext | None:
     """Resolve the Audiobookshelf token for the given Home Assistant user ID.
 
-    Strictly returns None if the user is not explicitly mapped in
-    audiobookshelf_plus's linked_users — never falls back to a default user.
-    If abs_user_id is provided, it must belong to that same ha_user_id.
+    Strictly returns None if the user is not explicitly mapped — never falls back
+    to a default user. If abs_user_id is provided, it must belong to ha_user_id.
     """
     contexts = resolve_user_contexts(hass, ha_user_id)
     if not contexts:
