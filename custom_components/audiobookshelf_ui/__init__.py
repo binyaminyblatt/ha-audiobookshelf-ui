@@ -24,6 +24,7 @@ from .api import (
     get_explicit_policy,
     resolve_user_context,
     resolve_user_contexts,
+    sign_author_url,
     sign_cover_url,
     sign_stream_url,
     sign_unlock_token,
@@ -38,7 +39,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.4.1"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.5.0"
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
@@ -80,6 +81,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if not hass.data.get(_VIEWS_KEY):
         hass.http.register_view(AudiobookshelfCoverProxyView(hass))
+        hass.http.register_view(AudiobookshelfAuthorProxyView(hass))
         hass.http.register_view(AudiobookshelfStreamProxyView(hass))
         hass.data[_VIEWS_KEY] = True
 
@@ -363,7 +365,7 @@ async def ws_home(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return home screen data: continue listening, listening stats, and recently added."""
+    """Return Audiobookshelf homepage shelves (Continue, Next in Series, Recent, Authors, etc.)."""
     ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
@@ -389,25 +391,100 @@ async def ws_home(
         raw_in_prog = [it for it in raw_in_prog if not _is_explicit_item(it)]
     continue_items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_in_prog]
 
-    recent_raw: list[dict[str, Any]] = []
+    shelves: list[dict[str, Any]] = []
+    shelf_by_key: dict[str, dict[str, Any]] = {}
+
     for lib_id in (msg.get("library_ids") or [])[:5]:
         try:
-            lib_resp = await abs_request(
-                hass,
-                ctx,
-                "GET",
-                f"/api/libraries/{lib_id}/items",
-                params={"limit": 12, "page": 0, "sort": "addedAt", "desc": 1},
+            pers = await abs_request(
+                hass, ctx, "GET", f"/api/libraries/{lib_id}/personalized"
             )
-            results = (lib_resp or {}).get("results") or []
-            if hide_explicit:
-                results = [it for it in results if not _is_explicit_item(it)]
-            recent_raw.extend(results)
         except Exception:  # noqa: BLE001
             continue
+        if not isinstance(pers, list):
+            continue
 
-    recent_items = [_normalize_item(it, secret, ctx, progress_map) for it in recent_raw]
-    recent_items.sort(key=lambda x: x.get("added_at") or 0, reverse=True)
+        for shelf in pers:
+            if not isinstance(shelf, dict):
+                continue
+            sid = str(shelf.get("id") or "")
+            stype = str(shelf.get("type") or "")
+            label = str(shelf.get("label") or sid)
+            if sid == "continue-listening":
+                continue
+
+            entities = shelf.get("entities") or []
+            norm_entities: list[dict[str, Any]] = []
+
+            if stype == "authors":
+                for au in entities:
+                    if not isinstance(au, dict) or not au.get("id"):
+                        continue
+                    au_id = str(au["id"])
+                    norm_entities.append(
+                        {
+                            "id": au_id,
+                            "name": str(au.get("name") or "Unknown"),
+                            "num_books": int(au.get("numBooks") or 0),
+                            "image_url": sign_author_url(
+                                secret, au_id, ctx.ha_user_id, ctx.abs_user_id
+                            )
+                            if au.get("imagePath")
+                            else None,
+                        }
+                    )
+            elif stype == "series":
+                for ser in entities:
+                    if not isinstance(ser, dict):
+                        continue
+                    books = ser.get("books") or []
+                    if hide_explicit:
+                        books = [b for b in books if not _is_explicit_item(b)]
+                    if not books:
+                        continue
+                    # Pick the next unread/in-progress book in the series if available
+                    target_book = next(
+                        (
+                            b
+                            for b in books
+                            if not (progress_map.get(b.get("id", "")) or {}).get("is_finished")
+                        ),
+                        books[0],
+                    )
+                    norm = _normalize_item(target_book, secret, ctx, progress_map)
+                    norm["series_name"] = ser.get("name") or norm["title"]
+                    norm["series_count"] = len(books)
+                    norm_entities.append(norm)
+            else:
+                for it in entities:
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    if hide_explicit and _is_explicit_item(it):
+                        continue
+                    norm_entities.append(_normalize_item(it, secret, ctx, progress_map))
+
+            if not norm_entities:
+                continue
+
+            key = f"{sid}:{stype}"
+            if key in shelf_by_key:
+                existing_ids = {e.get("id") for e in shelf_by_key[key]["entities"]}
+                for ne in norm_entities:
+                    if ne.get("id") not in existing_ids:
+                        shelf_by_key[key]["entities"].append(ne)
+                        existing_ids.add(ne.get("id"))
+            else:
+                entry = {
+                    "id": sid,
+                    "label": label,
+                    "type": stype,
+                    "entities": norm_entities,
+                }
+                shelf_by_key[key] = entry
+                shelves.append(entry)
+
+    for sh in shelves:
+        sh["entities"] = sh["entities"][:12]
 
     stats = {
         "today": float((stats_data or {}).get("today") or 0),
@@ -418,7 +495,7 @@ async def ws_home(
         msg["id"],
         {
             "continue_listening": continue_items,
-            "recently_added": recent_items[:12],
+            "shelves": shelves,
             "stats": stats,
         },
     )
@@ -852,6 +929,47 @@ class AudiobookshelfCoverProxyView(HomeAssistantView):
 
         session = async_get_clientsession(self.hass)
         url = f"{ctx.base_url}/api/items/{item_id}/cover?width=400"
+        async with session.get(
+            url, headers={"Authorization": f"Bearer {ctx.api_key}"}
+        ) as resp:
+            if resp.status >= 400:
+                return web.Response(status=resp.status)
+            body = await resp.read()
+            return web.Response(
+                body=body,
+                status=resp.status,
+                headers={
+                    "Content-Type": resp.headers.get("Content-Type", "image/jpeg"),
+                    "Cache-Control": "private, max-age=86400",
+                },
+            )
+
+
+class AudiobookshelfAuthorProxyView(HomeAssistantView):
+    """Signed proxy for Audiobookshelf author portraits."""
+
+    url = f"/api/{DOMAIN}/author/{{author_id}}"
+    name = f"api:{DOMAIN}:author"
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request, author_id: str) -> web.Response:
+        secret = await async_get_or_create_secret(self.hass)
+        uid = request.query.get("uid")
+        aid = request.query.get("aid")
+        if not verify_signed_params(
+            secret, "author", author_id, uid, aid, request.query.get("exp"), request.query.get("sig")
+        ):
+            return web.Response(status=403, text="Invalid or expired signature")
+
+        ctx = resolve_user_context(self.hass, uid, aid)
+        if ctx is None:
+            return web.Response(status=403, text="User not mapped")
+
+        session = async_get_clientsession(self.hass)
+        url = f"{ctx.base_url}/api/authors/{author_id}/image"
         async with session.get(
             url, headers={"Authorization": f"Bearer {ctx.api_key}"}
         ) as resp:

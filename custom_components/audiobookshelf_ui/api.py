@@ -251,6 +251,14 @@ def sign_cover_url(secret: bytes, item_id: str, uid: str, aid: str) -> str:
     return f"/api/{DOMAIN}/cover/{quote(item_id, safe='')}?{qs}"
 
 
+def sign_author_url(secret: bytes, author_id: str, uid: str, aid: str) -> str:
+    """Build a signed HA-proxied author image URL."""
+    exp = int(time.time()) + SIGNED_URL_TTL_SECONDS
+    sig = _compute_sig(secret, "author", author_id, uid, aid, exp)
+    qs = urlencode({"uid": uid, "aid": aid, "exp": exp, "sig": sig})
+    return f"/api/{DOMAIN}/author/{quote(author_id, safe='')}?{qs}"
+
+
 def sign_stream_url(secret: bytes, content_path: str, uid: str, aid: str) -> str:
     """Build a signed HA-proxied audio stream URL."""
     exp = int(time.time()) + SIGNED_URL_TTL_SECONDS

@@ -18,7 +18,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._pinError = "";
     this._tab = "home"; // "home" | "library" | "player" | "episodes"
     this._continueItems = [];
-    this._recentItems = [];
+    this._homeShelves = [];
     this._homeStats = null;
     this._selectedLibraryId = null;
     this._libraryItems = [];
@@ -304,7 +304,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._selectedAbsUserId = newAbsUserId;
     this._saveProfile(this._hass?.user?.id, newAbsUserId);
     this._continueItems = [];
-    this._recentItems = [];
+    this._homeShelves = [];
     this._homeStats = null;
     this._libraryItems = [];
     this._selectedLibraryId = null;
@@ -323,7 +323,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         library_ids: libIds,
       });
       this._continueItems = res.continue_listening || [];
-      this._recentItems = res.recently_added || [];
+      this._homeShelves = res.shelves || [];
       this._homeStats = res.stats || null;
       this._render();
     } catch (err) {
@@ -1181,16 +1181,24 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         ? `<div class="grid">${this._continueItems.map((it, idx) => this._renderItemCard(it, "cont", idx, true)).join("")}</div>`
         : `<p style="color:#94a3b8;">Nothing in progress right now. Switch to <strong>Libraries</strong> to find a book to play.</p>`;
 
-      const recentHtml = this._recentItems.length
-        ? `<h3 class="section-title">Recently Added</h3>
-           <div class="grid">${this._recentItems.map((it, idx) => this._renderItemCard(it, "recent", idx, false)).join("")}</div>`
-        : "";
+      const shelvesHtml = (this._homeShelves || [])
+        .map((sh, sIdx) => {
+          if (!sh.entities?.length) return "";
+          const cards =
+            sh.type === "authors"
+              ? sh.entities.map((au, idx) => this._renderAuthorCard(au, idx)).join("")
+              : sh.entities
+                  .map((it, idx) => this._renderItemCard(it, `shelf:${sIdx}`, idx, false))
+                  .join("");
+          return `<h3 class="section-title">${this._escape(sh.label)}</h3><div class="grid">${cards}</div>`;
+        })
+        .join("");
 
       bodyHtml = `
         ${statsHtml}
         <h3 class="section-title">Continue Listening</h3>
         ${contCards}
-        ${recentHtml}
+        ${shelvesHtml}
       `;
     } else if (this._tab === "library") {
       const libs = this._me?.libraries || [];
@@ -1350,13 +1358,33 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._attachListeners();
   }
 
+  _renderAuthorCard(author, idx) {
+    return `
+      <div class="book-card author-card" data-author-name="${this._escape(author.name)}">
+        <div class="cover-wrap" style="display:flex;align-items:center;justify-content:center;background:#162033;">
+          ${
+            author.image_url
+              ? `<img src="${this._escape(author.image_url)}" loading="lazy" alt="" />`
+              : `<span style="font-size:34px;opacity:0.5;">👤</span>`
+          }
+        </div>
+        <div class="book-meta">
+          <div class="book-title">${this._escape(author.name)}</div>
+          <div class="book-author">${author.num_books} ${author.num_books === 1 ? "book" : "books"}</div>
+        </div>
+      </div>
+    `;
+  }
+
   _renderItemCard(item, source, idx, showRemaining) {
     const pct = Math.min(100, Math.max(0, Math.round((item.progress || 0) * 100)));
     const remaining = Math.max(0, (item.duration || 0) - (item.current_time || 0));
-    const subHtml =
-      showRemaining && remaining > 0
-        ? `<div class="book-sub">${this._fmtDurationHuman(remaining)} left</div>`
-        : "";
+    const subText = item.series_name
+      ? `${item.series_name}${item.series_count ? ` (${item.series_count})` : ""}`
+      : showRemaining && remaining > 0
+      ? `${this._fmtDurationHuman(remaining)} left`
+      : "";
+    const subHtml = subText ? `<div class="book-sub">${this._escape(subText)}</div>` : "";
     return `
       <div class="book-card" data-source="${source}" data-idx="${idx}">
         <div class="cover-wrap">
@@ -1435,14 +1463,29 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._loadLibraryItems(this._libraryPage + 1);
     });
 
-    root.querySelectorAll(".book-card").forEach((card) => {
+    root.querySelectorAll(".author-card").forEach((card) => {
       card.addEventListener("click", () => {
-        const src = card.getAttribute("data-source");
+        const name = card.getAttribute("data-author-name") || "";
+        if (!name) return;
+        this._searchQuery = name;
+        this._tab = "library";
+        this._loadLibraryItems(0);
+        this._render();
+      });
+    });
+
+    root.querySelectorAll(".book-card:not(.author-card)").forEach((card) => {
+      card.addEventListener("click", () => {
+        const src = card.getAttribute("data-source") || "";
         const idx = Number(card.getAttribute("data-idx"));
         let item = null;
         if (src === "cont") item = this._continueItems[idx];
-        else if (src === "recent") item = this._recentItems[idx];
-        else item = this._libraryItems[idx];
+        else if (src.startsWith("shelf:")) {
+          const sIdx = Number(src.split(":")[1]);
+          item = this._homeShelves?.[sIdx]?.entities?.[idx] || null;
+        } else {
+          item = this._libraryItems[idx];
+        }
         if (item) this._openItemOrPlay(item);
       });
     });
