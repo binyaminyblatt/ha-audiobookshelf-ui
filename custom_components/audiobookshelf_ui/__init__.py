@@ -21,6 +21,7 @@ from .api import (
     abs_request,
     async_get_or_create_secret,
     resolve_user_context,
+    resolve_user_contexts,
     sign_cover_url,
     sign_stream_url,
     verify_signed_params,
@@ -33,7 +34,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.1.0"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.3.0"
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
@@ -80,6 +81,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if not hass.data.get(_WS_KEY):
         websocket_api.async_register_command(hass, ws_me)
+        websocket_api.async_register_command(hass, ws_home)
         websocket_api.async_register_command(hass, ws_continue_listening)
         websocket_api.async_register_command(hass, ws_library_items)
         websocket_api.async_register_command(hass, ws_item)
@@ -97,11 +99,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 def _require_context(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg_id: int
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg_id: int,
+    abs_user_id: str | None = None,
 ) -> UserContext | None:
     """Resolve UserContext or send an explicit unmapped_user error."""
     user = connection.user
-    ctx = resolve_user_context(hass, user.id if user else None)
+    ctx = resolve_user_context(hass, user.id if user else None, abs_user_id)
     if ctx is None:
         connection.send_error(
             msg_id,
@@ -137,7 +142,7 @@ def _extract_progress_map(me_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def _normalize_item(
     raw: dict[str, Any],
     secret: bytes,
-    uid: str,
+    ctx: UserContext,
     progress_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Normalize an Audiobookshelf libraryItem (or in-progress item) for the UI."""
@@ -183,30 +188,43 @@ def _normalize_item(
         "current_time": float(prog.get("current_time") or 0),
         "progress": float(prog.get("progress") or 0),
         "is_finished": bool(prog.get("is_finished", False)),
-        "cover_url": sign_cover_url(secret, item_id, uid) if item_id else None,
+        "added_at": raw.get("addedAt") or 0,
+        "cover_url": sign_cover_url(secret, item_id, ctx.ha_user_id, ctx.abs_user_id)
+        if item_id
+        else None,
     }
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/me"})
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/me",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+    }
+)
 @websocket_api.async_response
 async def ws_me(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return mapping status, user info, and libraries for the logged-in HA user."""
+    """Return mapping status, available profiles, and libraries for the logged-in HA user."""
     user = connection.user
-    ctx = resolve_user_context(hass, user.id if user else None)
-    if ctx is None:
+    ha_user_id = user.id if user else None
+    contexts = resolve_user_contexts(hass, ha_user_id)
+    if not contexts:
         connection.send_result(
             msg["id"],
             {
                 "mapped": False,
-                "ha_user_id": user.id if user else None,
+                "ha_user_id": ha_user_id,
                 "ha_user_name": user.name if user else "Unknown",
+                "available_users": [],
             },
         )
         return
+
+    requested_aid = msg.get("abs_user_id")
+    ctx = next((c for c in contexts if c.abs_user_id == requested_aid), contexts[0])
 
     try:
         libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
@@ -236,20 +254,94 @@ async def ws_me(
             "ha_user_name": user.name if user else ctx.username,
             "abs_username": ctx.username,
             "abs_user_id": ctx.abs_user_id,
+            "available_users": [
+                {"abs_user_id": c.abs_user_id, "username": c.username} for c in contexts
+            ],
             "libraries": libraries,
         },
     )
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/continue_listening"})
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/home",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("library_ids", default=[]): [str],
+    }
+)
+@websocket_api.async_response
+async def ws_home(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return home screen data: continue listening, listening stats, and recently added."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    secret = await async_get_or_create_secret(hass)
+    try:
+        in_prog = await abs_request(hass, ctx, "GET", "/api/me/items-in-progress")
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        stats_data = await abs_request(hass, ctx, "GET", "/api/me/listening-stats")
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    progress_map = _extract_progress_map(me_data or {})
+    raw_in_prog = (in_prog or {}).get("libraryItems") or []
+    continue_items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_in_prog]
+
+    recent_raw: list[dict[str, Any]] = []
+    for lib_id in (msg.get("library_ids") or [])[:5]:
+        try:
+            lib_resp = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{lib_id}/items",
+                params={"limit": 8, "page": 0, "sort": "addedAt", "desc": 1},
+            )
+            recent_raw.extend((lib_resp or {}).get("results") or [])
+        except Exception:  # noqa: BLE001
+            continue
+
+    recent_items = [_normalize_item(it, secret, ctx, progress_map) for it in recent_raw]
+    recent_items.sort(key=lambda x: x.get("added_at") or 0, reverse=True)
+
+    stats = {
+        "today": float((stats_data or {}).get("today") or 0),
+        "total_time": float((stats_data or {}).get("totalTime") or 0),
+    }
+
+    connection.send_result(
+        msg["id"],
+        {
+            "continue_listening": continue_items,
+            "recently_added": recent_items[:12],
+            "stats": stats,
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/continue_listening",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+    }
+)
 @websocket_api.async_response
 async def ws_continue_listening(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return the logged-in user's in-progress items across all libraries."""
-    ctx = _require_context(hass, connection, msg["id"])
+    """Return the selected user's in-progress items across all libraries."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
 
@@ -266,13 +358,14 @@ async def ws_continue_listening(
 
     progress_map = _extract_progress_map(me_data or {})
     raw_items = (in_prog or {}).get("libraryItems") or []
-    items = [_normalize_item(it, secret, ctx.ha_user_id, progress_map) for it in raw_items]
+    items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_items]
     connection.send_result(msg["id"], {"items": items})
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/library_items",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
         vol.Required("library_id"): str,
         vol.Optional("search", default=""): str,
         vol.Optional("limit", default=30): int,
@@ -286,7 +379,7 @@ async def ws_library_items(
     msg: dict[str, Any],
 ) -> None:
     """Browse or search items in a specific Audiobookshelf library."""
-    ctx = _require_context(hass, connection, msg["id"])
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
 
@@ -330,13 +423,14 @@ async def ws_library_items(
         return
 
     progress_map = _extract_progress_map(me_data or {})
-    items = [_normalize_item(it, secret, ctx.ha_user_id, progress_map) for it in raw_items]
+    items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_items]
     connection.send_result(msg["id"], {"items": items, "total": total, "page": page})
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/item",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
         vol.Required("item_id"): str,
     }
 )
@@ -347,7 +441,7 @@ async def ws_item(
     msg: dict[str, Any],
 ) -> None:
     """Get expanded item details (including podcast episodes and chapters)."""
-    ctx = _require_context(hass, connection, msg["id"])
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
 
@@ -367,7 +461,7 @@ async def ws_item(
         connection.send_error(msg["id"], "abs_error", str(err))
         return
 
-    item = _normalize_item(raw, secret, ctx.ha_user_id)
+    item = _normalize_item(raw, secret, ctx)
     media = raw.get("media") or {}
     item["description"] = (media.get("metadata") or {}).get("description") or ""
     item["chapters"] = [
@@ -394,6 +488,7 @@ async def ws_item(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/play",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
         vol.Required("item_id"): str,
         vol.Optional("episode_id"): vol.Any(str, None),
     }
@@ -405,7 +500,7 @@ async def ws_play(
     msg: dict[str, Any],
 ) -> None:
     """Open an Audiobookshelf playback session and return signed stream URLs."""
-    ctx = _require_context(hass, connection, msg["id"])
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
 
@@ -417,7 +512,7 @@ async def ws_play(
     payload = {
         "deviceInfo": {
             "clientName": "Home Assistant UI",
-            "deviceId": f"ha_ui_{ctx.ha_user_id}",
+            "deviceId": f"ha_ui_{ctx.ha_user_id}_{ctx.abs_user_id}",
         },
         "supportedMimeTypes": [
             "audio/mpeg",
@@ -451,7 +546,9 @@ async def ws_play(
                 "start_offset": float(tr.get("startOffset") or 0),
                 "duration": float(tr.get("duration") or 0),
                 "mime_type": tr.get("mimeType") or "audio/mpeg",
-                "stream_url": sign_stream_url(secret, content_url, ctx.ha_user_id),
+                "stream_url": sign_stream_url(
+                    secret, content_url, ctx.ha_user_id, ctx.abs_user_id
+                ),
             }
         )
 
@@ -475,7 +572,7 @@ async def ws_play(
             "author": session.get("displayAuthor") or "",
             "duration": float(session.get("duration") or 0),
             "current_time": float(session.get("currentTime") or 0),
-            "cover_url": sign_cover_url(secret, item_id, ctx.ha_user_id),
+            "cover_url": sign_cover_url(secret, item_id, ctx.ha_user_id, ctx.abs_user_id),
             "chapters": chapters,
             "tracks": tracks,
         },
@@ -485,6 +582,7 @@ async def ws_play(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/sync",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
         vol.Required("item_id"): str,
         vol.Optional("episode_id"): vol.Any(str, None),
         vol.Optional("session_id"): vol.Any(str, None),
@@ -500,8 +598,8 @@ async def ws_sync(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Sync playback progress to Audiobookshelf as the logged-in user."""
-    ctx = _require_context(hass, connection, msg["id"])
+    """Sync playback progress to Audiobookshelf as the selected mapped user."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
 
@@ -557,6 +655,7 @@ async def ws_sync(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/close_session",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
         vol.Required("session_id"): str,
         vol.Optional("current_time", default=0.0): vol.Coerce(float),
         vol.Optional("duration", default=0.0): vol.Coerce(float),
@@ -570,7 +669,7 @@ async def ws_close_session(
     msg: dict[str, Any],
 ) -> None:
     """Close an open Audiobookshelf playback session."""
-    ctx = _require_context(hass, connection, msg["id"])
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
 
@@ -607,12 +706,13 @@ class AudiobookshelfCoverProxyView(HomeAssistantView):
     async def get(self, request: web.Request, item_id: str) -> web.Response:
         secret = await async_get_or_create_secret(self.hass)
         uid = request.query.get("uid")
+        aid = request.query.get("aid")
         if not verify_signed_params(
-            secret, "cover", item_id, uid, request.query.get("exp"), request.query.get("sig")
+            secret, "cover", item_id, uid, aid, request.query.get("exp"), request.query.get("sig")
         ):
             return web.Response(status=403, text="Invalid or expired signature")
 
-        ctx = resolve_user_context(self.hass, uid)
+        ctx = resolve_user_context(self.hass, uid, aid)
         if ctx is None:
             return web.Response(status=403, text="User not mapped")
 
@@ -647,16 +747,23 @@ class AudiobookshelfStreamProxyView(HomeAssistantView):
     async def get(self, request: web.Request) -> web.StreamResponse:
         secret = await async_get_or_create_secret(self.hass)
         uid = request.query.get("uid")
+        aid = request.query.get("aid")
         content_path = request.query.get("path") or ""
         if not content_path.startswith("/"):
             return web.Response(status=400, text="Invalid path")
 
         if not verify_signed_params(
-            secret, "stream", content_path, uid, request.query.get("exp"), request.query.get("sig")
+            secret,
+            "stream",
+            content_path,
+            uid,
+            aid,
+            request.query.get("exp"),
+            request.query.get("sig"),
         ):
             return web.Response(status=403, text="Invalid or expired signature")
 
-        ctx = resolve_user_context(self.hass, uid)
+        ctx = resolve_user_context(self.hass, uid, aid)
         if ctx is None:
             return web.Response(status=403, text="User not mapped")
 

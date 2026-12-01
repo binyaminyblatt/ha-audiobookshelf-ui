@@ -40,15 +40,12 @@ class UserContext:
     entry_id: str
 
 
-def resolve_user_context(hass: HomeAssistant, ha_user_id: str | None) -> UserContext | None:
-    """Resolve the Audiobookshelf token for the given Home Assistant user ID.
-
-    Strictly returns None if the user is not explicitly mapped in
-    audiobookshelf_plus's linked_users — never falls back to a default user.
-    """
+def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[UserContext]:
+    """Return all Audiobookshelf profiles mapped to the given Home Assistant user ID."""
     if not ha_user_id:
-        return None
+        return []
 
+    contexts: list[UserContext] = []
     for entry in hass.config_entries.async_entries(ABS_PLUS_DOMAIN):
         base_url = str(entry.data.get(CONF_URL, "")).rstrip("/")
         if not base_url:
@@ -60,15 +57,37 @@ def resolve_user_context(hass: HomeAssistant, ha_user_id: str | None) -> UserCon
             if not isinstance(info, dict):
                 continue
             if info.get("ha_user_id") == ha_user_id and info.get("api_key"):
-                return UserContext(
-                    ha_user_id=ha_user_id,
-                    abs_user_id=str(abs_user_id),
-                    username=str(info.get("username") or abs_user_id),
-                    base_url=base_url,
-                    api_key=str(info["api_key"]),
-                    entry_id=entry.entry_id,
+                contexts.append(
+                    UserContext(
+                        ha_user_id=ha_user_id,
+                        abs_user_id=str(abs_user_id),
+                        username=str(info.get("username") or abs_user_id),
+                        base_url=base_url,
+                        api_key=str(info["api_key"]),
+                        entry_id=entry.entry_id,
+                    )
                 )
-    return None
+    return contexts
+
+
+def resolve_user_context(
+    hass: HomeAssistant, ha_user_id: str | None, abs_user_id: str | None = None
+) -> UserContext | None:
+    """Resolve the Audiobookshelf token for the given Home Assistant user ID.
+
+    Strictly returns None if the user is not explicitly mapped in
+    audiobookshelf_plus's linked_users — never falls back to a default user.
+    If abs_user_id is provided, it must belong to that same ha_user_id.
+    """
+    contexts = resolve_user_contexts(hass, ha_user_id)
+    if not contexts:
+        return None
+    if abs_user_id:
+        for ctx in contexts:
+            if ctx.abs_user_id == abs_user_id:
+                return ctx
+        return None
+    return contexts[0]
 
 
 async def async_get_or_create_secret(hass: HomeAssistant) -> bytes:
@@ -90,16 +109,24 @@ async def async_get_or_create_secret(hass: HomeAssistant) -> bytes:
     return secret
 
 
-def _compute_sig(secret: bytes, kind: str, target: str, uid: str, exp: int) -> str:
-    payload = f"{kind}:{target}:{uid}:{exp}".encode("utf-8")
+def _compute_sig(
+    secret: bytes, kind: str, target: str, uid: str, aid: str, exp: int
+) -> str:
+    payload = f"{kind}:{target}:{uid}:{aid}:{exp}".encode("utf-8")
     return hmac.new(secret, payload, hashlib.sha256).hexdigest()
 
 
 def verify_signed_params(
-    secret: bytes, kind: str, target: str, uid: str | None, exp_raw: str | None, sig: str | None
+    secret: bytes,
+    kind: str,
+    target: str,
+    uid: str | None,
+    aid: str | None,
+    exp_raw: str | None,
+    sig: str | None,
 ) -> bool:
     """Verify an HMAC-signed proxy URL."""
-    if not uid or not exp_raw or not sig:
+    if not uid or not aid or not exp_raw or not sig:
         return False
     try:
         exp = int(exp_raw)
@@ -107,23 +134,23 @@ def verify_signed_params(
         return False
     if exp < int(time.time()):
         return False
-    expected = _compute_sig(secret, kind, target, uid, exp)
+    expected = _compute_sig(secret, kind, target, uid, aid, exp)
     return hmac.compare_digest(expected, sig)
 
 
-def sign_cover_url(secret: bytes, item_id: str, uid: str) -> str:
+def sign_cover_url(secret: bytes, item_id: str, uid: str, aid: str) -> str:
     """Build a signed HA-proxied cover URL."""
     exp = int(time.time()) + SIGNED_URL_TTL_SECONDS
-    sig = _compute_sig(secret, "cover", item_id, uid, exp)
-    qs = urlencode({"uid": uid, "exp": exp, "sig": sig})
+    sig = _compute_sig(secret, "cover", item_id, uid, aid, exp)
+    qs = urlencode({"uid": uid, "aid": aid, "exp": exp, "sig": sig})
     return f"/api/{DOMAIN}/cover/{quote(item_id, safe='')}?{qs}"
 
 
-def sign_stream_url(secret: bytes, content_path: str, uid: str) -> str:
+def sign_stream_url(secret: bytes, content_path: str, uid: str, aid: str) -> str:
     """Build a signed HA-proxied audio stream URL."""
     exp = int(time.time()) + SIGNED_URL_TTL_SECONDS
-    sig = _compute_sig(secret, "stream", content_path, uid, exp)
-    qs = urlencode({"path": content_path, "uid": uid, "exp": exp, "sig": sig})
+    sig = _compute_sig(secret, "stream", content_path, uid, aid, exp)
+    qs = urlencode({"path": content_path, "uid": uid, "aid": aid, "exp": exp, "sig": sig})
     return f"/api/{DOMAIN}/stream?{qs}"
 
 
