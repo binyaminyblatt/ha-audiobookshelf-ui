@@ -1,0 +1,24 @@
+search_and_play:
+  name: Search and play audiobook
+  description: Search Audiobookshelf for a book or series (including "Series book 1") and open/play it on the Audiobookshelf UI card.
+  fields:
+    query:
+      name: Search query
+      description: Book title, author, or series (e.g., "the wheel of time book 1").
+      required: true
+      example: "the wheel of time book 1"
+      selector:
+        text:
+    play:
+      name: Start playback
+      description: Start playing immediately (true) or show details/search results (false).
+      required: false
+      default: true
+      selector:
+        boolean:
+    user:
+      name: Audiobookshelf user
+      description: Optional Audiobookshelf username to search/play as.
+      required: false
+      selector:
+        text:

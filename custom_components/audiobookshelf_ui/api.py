@@ -180,6 +180,38 @@ def resolve_user_context(
     return contexts[0]
 
 
+def resolve_voice_user_context(
+    hass: HomeAssistant, username: str | None = None
+) -> UserContext | None:
+    """Resolve a UserContext for voice/automation calls without an active browser user."""
+    _, _, linked_users, _ = _get_plus_config(hass)
+    candidate_ha_ids: list[str] = []
+    for ui_entry in hass.config_entries.async_entries(DOMAIN):
+        for rule in ui_entry.options.get(CONF_MAPPINGS) or []:
+            if not isinstance(rule, dict):
+                continue
+            for uid in rule.get("ha_user_ids") or []:
+                if uid and uid not in candidate_ha_ids:
+                    candidate_ha_ids.append(uid)
+    for info in linked_users.values():
+        if isinstance(info, dict) and info.get("ha_user_id"):
+            uid = str(info["ha_user_id"])
+            if uid not in candidate_ha_ids:
+                candidate_ha_ids.append(uid)
+
+    all_contexts: list[UserContext] = []
+    for uid in candidate_ha_ids:
+        all_contexts.extend(resolve_user_contexts(hass, uid))
+    if not all_contexts:
+        return None
+    if username:
+        target = username.strip().lower()
+        for ctx in all_contexts:
+            if ctx.username.lower() == target or ctx.abs_user_id.lower() == target:
+                return ctx
+    return all_contexts[0]
+
+
 async def async_get_or_create_secret(hass: HomeAssistant) -> bytes:
     """Load or generate the HMAC secret used to sign cover/stream/unlock tokens."""
     domain_data = hass.data.setdefault(DOMAIN, {})

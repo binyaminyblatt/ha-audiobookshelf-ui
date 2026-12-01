@@ -52,6 +52,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._syncTimer = null;
     this._handoffEntity = "";
     this._clientId = this._getOrCreateClientId();
+    this._cmdUnsub = null;
 
     this._bindAudioEvents();
   }
@@ -87,6 +88,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._initialized = true;
       this._selectedAbsUserId = this._loadSavedProfile(newUserId);
       this._unlockToken = this._loadUnlockToken(newUserId);
+      this._subscribeVoiceCommands();
       this._bootstrap();
     }
   }
@@ -97,6 +99,38 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     if (this._libObserver) {
       this._libObserver.disconnect();
       this._libObserver = null;
+    }
+    if (this._cmdUnsub) {
+      Promise.resolve(this._cmdUnsub).then((unsub) => {
+        if (typeof unsub === "function") unsub();
+      }).catch(() => {});
+      this._cmdUnsub = null;
+    }
+  }
+
+  _subscribeVoiceCommands() {
+    if (this._cmdUnsub || !this._hass?.connection?.subscribeEvents) return;
+    this._cmdUnsub = this._hass.connection.subscribeEvents(
+      (ev) => {
+        if (ev?.data) this._applyVoiceCommand(ev.data);
+      },
+      "audiobookshelf_ui_command"
+    );
+  }
+
+  async _applyVoiceCommand(cmd) {
+    if (!cmd || !this._me?.mapped) return;
+    if (cmd.action === "play" && cmd.item_id) {
+      await this._startPlayback(cmd.item_id, cmd.episode_id || null);
+    } else if (cmd.action === "search") {
+      if (cmd.item_id) {
+        await this._openItemOrPlay({ id: cmd.item_id });
+      } else if (cmd.query) {
+        this._searchQuery = cmd.query;
+        this._tab = "library";
+        await this._loadLibraryItems(0);
+        this._render();
+      }
     }
   }
 
@@ -299,6 +333,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         this._loadLibraryItems(0);
       } else {
         this._libraryItems = [];
+      }
+      try {
+        const pending = await this._hass.callWS({ type: "audiobookshelf_ui/consume_command" });
+        if (pending?.command) {
+          await this._applyVoiceCommand(pending.command);
+        }
+      } catch {
+        // Ignore if backend hasn't restarted yet
       }
     } catch (err) {
       this._error = err?.message || "Failed to connect to Audiobookshelf UI backend.";
