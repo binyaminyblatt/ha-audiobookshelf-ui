@@ -14,11 +14,20 @@
   "options": {
     "step": {
       "init": {
-        "title": "Audiobookshelf UI User Mappings",
-        "description": "Map Audiobookshelf profiles (via Audiobookshelf Plus keys, legacy tokens, or manual API keys) to one or more Home Assistant accounts.",
+        "title": "Audiobookshelf UI Settings",
+        "description": "Manage user mappings and public display explicit-content filtering.",
         "menu_options": {
           "add_mapping": "Add user mapping",
-          "remove_mapping": "Remove user mapping"
+          "remove_mapping": "Remove user mapping",
+          "public_displays": "Public display & explicit filter"
+        }
+      },
+      "public_displays": {
+        "title": "Public Display & Explicit Filter",
+        "description": "Hide explicit items and empty libraries on selected Home Assistant accounts (e.g. Echo Show). Tap the header 5 times within 3 seconds and enter the unlock code to temporarily reveal them.",
+        "data": {
+          "hide_explicit_users": "Hide explicit content on these HA accounts",
+          "explicit_unlock_pin": "Unlock code (PIN)"
         }
       },
       "add_mapping": {

@@ -16,7 +16,14 @@ from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 
 from .api import async_fetch_abs_users
-from .const import ABS_PLUS_DOMAIN, CONF_LINKED_USERS, CONF_MAPPINGS, DOMAIN
+from .const import (
+    ABS_PLUS_DOMAIN,
+    CONF_EXPLICIT_PIN,
+    CONF_HIDE_EXPLICIT_USERS,
+    CONF_LINKED_USERS,
+    CONF_MAPPINGS,
+    DOMAIN,
+)
 
 
 class AudiobookshelfUIConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -47,7 +54,7 @@ class AudiobookshelfUIConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
-    """Manage many-to-many user mappings, legacy tokens, and manual API keys."""
+    """Manage many-to-many user mappings, legacy tokens, and public display settings."""
 
     async def _get_ha_users(self) -> dict[str, str]:
         return {
@@ -67,18 +74,47 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
                     out[str(abs_id)] = str(info.get("username") or abs_id)
         return out
 
+    def _preserved_options(self) -> dict[str, Any]:
+        return dict(self.config_entry.options)
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Show mapping menu."""
+        """Show options menu."""
         mappings = list(self.config_entry.options.get(CONF_MAPPINGS) or [])
-        menu_options = ["add_mapping"]
+        menu_options = ["add_mapping", "public_displays"]
         if mappings:
-            menu_options.append("remove_mapping")
+            menu_options.insert(1, "remove_mapping")
         return self.async_show_menu(
             step_id="init",
             menu_options=menu_options,
         )
+
+    async def async_step_public_displays(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Configure explicit-content blocking for public displays (e.g. Echo Show)."""
+        ha_users = await self._get_ha_users()
+        opts = self._preserved_options()
+        current_users = [
+            uid for uid in (opts.get(CONF_HIDE_EXPLICIT_USERS) or []) if uid in ha_users
+        ]
+        current_pin = str(opts.get(CONF_EXPLICIT_PIN) or "")
+
+        if user_input is not None:
+            opts[CONF_HIDE_EXPLICIT_USERS] = list(user_input.get(CONF_HIDE_EXPLICIT_USERS) or [])
+            opts[CONF_EXPLICIT_PIN] = str(user_input.get(CONF_EXPLICIT_PIN) or "").strip()
+            return self.async_create_entry(data=opts)
+
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_HIDE_EXPLICIT_USERS, default=current_users
+                ): cv.multi_select(ha_users),
+                vol.Optional(CONF_EXPLICIT_PIN, default=current_pin): str,
+            }
+        )
+        return self.async_show_form(step_id="public_displays", data_schema=schema)
 
     async def async_step_add_mapping(
         self, user_input: dict[str, Any] | None = None
@@ -118,7 +154,8 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
             if not ha_user_ids:
                 errors["ha_user_ids"] = "missing_ha_users"
             elif abs_user:
-                mappings = list(self.config_entry.options.get(CONF_MAPPINGS) or [])
+                opts = self._preserved_options()
+                mappings = list(opts.get(CONF_MAPPINGS) or [])
                 rule: dict[str, Any] = {
                     "id": uuid.uuid4().hex[:8],
                     "ha_user_ids": ha_user_ids,
@@ -141,11 +178,13 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
 
                 if not errors:
                     mappings.append(rule)
-                    return self.async_create_entry(data={CONF_MAPPINGS: mappings})
+                    opts[CONF_MAPPINGS] = mappings
+                    return self.async_create_entry(data=opts)
             elif not manual_username or not manual_api_key:
                 errors["base"] = "missing_abs_source"
             else:
-                mappings = list(self.config_entry.options.get(CONF_MAPPINGS) or [])
+                opts = self._preserved_options()
+                mappings = list(opts.get(CONF_MAPPINGS) or [])
                 mappings.append(
                     {
                         "id": uuid.uuid4().hex[:8],
@@ -154,7 +193,8 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
                         "api_key": manual_api_key,
                     }
                 )
-                return self.async_create_entry(data={CONF_MAPPINGS: mappings})
+                opts[CONF_MAPPINGS] = mappings
+                return self.async_create_entry(data=opts)
 
         schema = vol.Schema(
             {
@@ -171,12 +211,13 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
     ) -> ConfigFlowResult:
         """Remove one or more custom user mapping rules."""
         ha_users = await self._get_ha_users()
-        mappings = list(self.config_entry.options.get(CONF_MAPPINGS) or [])
+        opts = self._preserved_options()
+        mappings = list(opts.get(CONF_MAPPINGS) or [])
 
         if user_input is not None:
             to_remove = set(user_input.get("remove_ids") or [])
-            kept = [r for r in mappings if r.get("id") not in to_remove]
-            return self.async_create_entry(data={CONF_MAPPINGS: kept})
+            opts[CONF_MAPPINGS] = [r for r in mappings if r.get("id") not in to_remove]
+            return self.async_create_entry(data=opts)
 
         choices = {}
         for rule in mappings:

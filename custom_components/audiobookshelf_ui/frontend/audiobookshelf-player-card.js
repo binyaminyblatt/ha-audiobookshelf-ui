@@ -11,6 +11,11 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._error = null;
     this._me = null;
     this._selectedAbsUserId = null;
+    this._unlockToken = null;
+    this._tapTimes = [];
+    this._showPinModal = false;
+    this._pinValue = "";
+    this._pinError = "";
     this._tab = "home"; // "home" | "library" | "player" | "episodes"
     this._continueItems = [];
     this._recentItems = [];
@@ -56,6 +61,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     if (!this._initialized || (newUserId && newUserId !== prevUserId)) {
       this._initialized = true;
       this._selectedAbsUserId = this._loadSavedProfile(newUserId);
+      this._unlockToken = this._loadUnlockToken(newUserId);
       this._bootstrap();
     }
   }
@@ -66,6 +72,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   _storageKey(haUserId) {
     return haUserId ? `abs_ui_profile_${haUserId}` : null;
+  }
+
+  _unlockStorageKey(haUserId) {
+    return haUserId ? `abs_ui_unlock_${haUserId}` : null;
   }
 
   _loadSavedProfile(haUserId) {
@@ -82,7 +92,27 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const key = this._storageKey(haUserId);
       if (key && absUserId) localStorage.setItem(key, absUserId);
     } catch {
-      // Ignore storage restrictions
+      // Ignore
+    }
+  }
+
+  _loadUnlockToken(haUserId) {
+    try {
+      const key = this._unlockStorageKey(haUserId);
+      return key ? sessionStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _saveUnlockToken(haUserId, token) {
+    try {
+      const key = this._unlockStorageKey(haUserId);
+      if (!key) return;
+      if (token) sessionStorage.setItem(key, token);
+      else sessionStorage.removeItem(key);
+    } catch {
+      // Ignore
     }
   }
 
@@ -161,6 +191,49 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
   }
 
+  _handleSecretTap() {
+    if (!this._me?.explicit_policy || !this._me?.can_unlock_explicit || !this._me?.explicit_locked) {
+      return;
+    }
+    const now = Date.now();
+    this._tapTimes = this._tapTimes.filter((t) => now - t <= 3000);
+    this._tapTimes.push(now);
+    if (this._tapTimes.length >= 5) {
+      this._tapTimes = [];
+      this._pinValue = "";
+      this._pinError = "";
+      this._showPinModal = true;
+      this._render();
+    }
+  }
+
+  async _submitPin() {
+    if (!this._hass || !this._pinValue) return;
+    this._pinError = "";
+    try {
+      const res = await this._hass.callWS({
+        type: "audiobookshelf_ui/unlock_explicit",
+        pin: this._pinValue,
+      });
+      this._unlockToken = res.unlock_token;
+      this._saveUnlockToken(this._hass.user?.id, this._unlockToken);
+      this._showPinModal = false;
+      this._pinValue = "";
+      await this._bootstrap();
+    } catch (err) {
+      this._pinError = err?.message || "Incorrect code.";
+      this._pinValue = "";
+      this._render();
+    }
+  }
+
+  async _relockExplicit() {
+    this._unlockToken = null;
+    this._saveUnlockToken(this._hass?.user?.id, null);
+    this._selectedLibraryId = null;
+    await this._bootstrap();
+  }
+
   async _bootstrap() {
     if (!this._hass) return;
     this._loading = true;
@@ -171,6 +244,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const me = await this._hass.callWS({
         type: "audiobookshelf_ui/me",
         abs_user_id: this._selectedAbsUserId,
+        unlock_token: this._unlockToken,
       });
       this._me = me;
       if (!me.mapped) {
@@ -178,15 +252,23 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         this._render();
         return;
       }
+      if (me.explicit_locked && this._unlockToken) {
+        this._unlockToken = null;
+        this._saveUnlockToken(this._hass.user?.id, null);
+      }
       this._selectedAbsUserId = me.abs_user_id;
       this._saveProfile(this._hass.user?.id, me.abs_user_id);
 
       if (me.libraries?.length && !me.libraries.some((l) => l.id === this._selectedLibraryId)) {
         this._selectedLibraryId = me.libraries[0].id;
+      } else if (!me.libraries?.length) {
+        this._selectedLibraryId = null;
       }
       await this._loadHomeData();
       if (this._selectedLibraryId) {
         this._loadLibraryItems(0);
+      } else {
+        this._libraryItems = [];
       }
     } catch (err) {
       this._error = err?.message || "Failed to connect to Audiobookshelf UI backend.";
@@ -237,6 +319,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const res = await this._hass.callWS({
         type: "audiobookshelf_ui/home",
         abs_user_id: this._selectedAbsUserId,
+        unlock_token: this._unlockToken,
         library_ids: libIds,
       });
       this._continueItems = res.continue_listening || [];
@@ -256,6 +339,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const res = await this._hass.callWS({
         type: "audiobookshelf_ui/library_items",
         abs_user_id: this._selectedAbsUserId,
+        unlock_token: this._unlockToken,
         library_id: this._selectedLibraryId,
         search: this._searchQuery,
         limit: 24,
@@ -276,6 +360,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         const res = await this._hass.callWS({
           type: "audiobookshelf_ui/item",
           abs_user_id: this._selectedAbsUserId,
+          unlock_token: this._unlockToken,
           item_id: item.id,
         });
         this._podcastDetail = res.item;
@@ -310,6 +395,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const session = await this._hass.callWS({
         type: "audiobookshelf_ui/play",
         abs_user_id: this._selectedAbsUserId,
+        unlock_token: this._unlockToken,
         item_id: itemId,
         episode_id: episodeId,
       });
@@ -401,7 +487,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         is_finished: isFinished,
       });
     } catch {
-      // Non-fatal; will retry on next sync
+      // Non-fatal
     }
   }
 
@@ -513,9 +599,32 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       `;
     }
     if (this._me?.abs_username) {
-      return `<span class="user-pill">${this._escape(this._me.abs_username)}</span>`;
+      return `<span id="user-pill" class="user-pill">${this._escape(this._me.abs_username)}</span>`;
     }
     return "";
+  }
+
+  _renderPinModal() {
+    if (!this._showPinModal) return "";
+    const dots = "•".repeat(this._pinValue.length) || "Enter code";
+    return `
+      <div class="modal-backdrop">
+        <div class="modal-card">
+          <h3 style="margin:0 0 8px;">Unlock Explicit Content</h3>
+          <div class="pin-display">${this._escape(dots)}</div>
+          ${this._pinError ? `<div class="pin-error">${this._escape(this._pinError)}</div>` : ""}
+          <div class="keypad">
+            ${["1","2","3","4","5","6","7","8","9","Clear","0","⌫"].map((k) =>
+              `<button class="key-btn" data-key="${k}">${k}</button>`
+            ).join("")}
+          </div>
+          <div class="modal-actions">
+            <button class="tab-btn" id="pin-cancel">Cancel</button>
+            <button class="tab-btn active" id="pin-submit">Unlock</button>
+          </div>
+        </div>
+      </div>
+    `;
   }
 
   _render() {
@@ -533,6 +642,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           color: #f4f5f7;
         }
         .shell {
+          position: relative;
           display: flex;
           flex-direction: column;
           height: 100%;
@@ -558,6 +668,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           gap: 10px;
           font-weight: 600;
           font-size: 16px;
+          user-select: none;
+        }
+        #brand-trigger {
+          cursor: pointer;
         }
         .user-pill, .profile-select {
           font-size: 12px;
@@ -574,6 +688,15 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         .profile-select option {
           background: #1a2236;
           color: #f4f5f7;
+        }
+        .lock-btn {
+          font-size: 12px;
+          padding: 4px 10px;
+          border-radius: 999px;
+          background: rgba(245, 158, 11, 0.18);
+          color: #fcd34d;
+          border: 1px solid rgba(245, 158, 11, 0.4);
+          cursor: pointer;
         }
         .tabs {
           display: flex;
@@ -940,6 +1063,64 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           gap: 10px;
           margin-top: 16px;
         }
+        .modal-backdrop {
+          position: absolute;
+          inset: 0;
+          background: rgba(5, 8, 18, 0.82);
+          backdrop-filter: blur(6px);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          z-index: 20;
+          padding: 16px;
+        }
+        .modal-card {
+          width: 100%;
+          max-width: 320px;
+          background: #1e293b;
+          border: 1px solid rgba(255,255,255,0.15);
+          border-radius: 16px;
+          padding: 20px;
+          text-align: center;
+        }
+        .pin-display {
+          padding: 10px;
+          border-radius: 10px;
+          background: rgba(0,0,0,0.35);
+          font-size: 20px;
+          letter-spacing: 4px;
+          margin-bottom: 10px;
+          min-height: 28px;
+        }
+        .pin-error {
+          color: #fca5a5;
+          font-size: 12px;
+          margin-bottom: 8px;
+        }
+        .keypad {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 8px;
+          margin-bottom: 14px;
+        }
+        .key-btn {
+          padding: 12px 8px;
+          border-radius: 10px;
+          background: rgba(255,255,255,0.1);
+          color: #fff;
+          border: 1px solid rgba(255,255,255,0.12);
+          font-size: 16px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .modal-actions {
+          display: flex;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        .modal-actions button {
+          flex: 1;
+        }
       </style>
     `;
 
@@ -961,7 +1142,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
               </p>
               <p>
                 Please open <strong>Settings → Devices &amp; Services → Audiobookshelf Plus → Configure</strong>
-                and map this user.
+                or <strong>Audiobookshelf UI → Configure</strong> to map this user.
               </p>
             </div>
           </div>
@@ -1017,7 +1198,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
             `<button class="lib-pill ${l.id === this._selectedLibraryId ? "active" : ""}" data-lib="${this._escape(l.id)}">${this._escape(l.name)}</button>`
         )
         .join("");
-      const cards = this._libraryItems.length
+      const cards = !libs.length
+        ? `<p style="color:#94a3b8;">No visible libraries.</p>`
+        : this._libraryItems.length
         ? `<div class="grid">${this._libraryItems.map((it, idx) => this._renderItemCard(it, "lib", idx, false)).join("")}</div>`
         : `<p style="color:#94a3b8;">No items found.</p>`;
       const hasPrev = this._libraryPage > 0 && !this._searchQuery;
@@ -1025,7 +1208,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       bodyHtml = `
         <div class="lib-bar">
           <div class="lib-pills">${pills}</div>
-          <input id="search-input" class="search-input" type="search" placeholder="Search title or author…" value="${this._escape(this._searchQuery)}" />
+          ${libs.length ? `<input id="search-input" class="search-input" type="search" placeholder="Search title or author…" value="${this._escape(this._searchQuery)}" />` : ""}
         </div>
         ${cards}
         ${
@@ -1133,13 +1316,19 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           </div>`
         : "";
 
+    const relockBtn =
+      this._me?.explicit_policy && !this._me?.explicit_locked
+        ? `<button class="lock-btn" id="btn-relock" title="Hide explicit content">🔓 Lock</button>`
+        : "";
+
     root.innerHTML = `
       ${styles}
       <div class="shell">
         <div class="topbar">
           <div class="brand">
-            <span>Audiobookshelf</span>
+            <span id="brand-trigger">Audiobookshelf</span>
             ${this._renderUserBadge()}
+            ${relockBtn}
           </div>
           <div class="tabs">
             <button class="tab-btn ${this._tab === "home" ? "active" : ""}" data-tab="home">Home</button>
@@ -1152,6 +1341,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           ${bodyHtml}
         </div>
         ${miniBar}
+        ${this._renderPinModal()}
       </div>
     `;
 
@@ -1185,9 +1375,32 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     const root = this.shadowRoot;
     if (!root) return;
 
+    root.querySelector("#brand-trigger")?.addEventListener("click", () => this._handleSecretTap());
+    root.querySelector("#user-pill")?.addEventListener("click", () => this._handleSecretTap());
+    root.querySelector("#btn-relock")?.addEventListener("click", () => this._relockExplicit());
+
     root.querySelector("#profile-select")?.addEventListener("change", (e) => {
       this._switchProfile(e.target.value);
     });
+
+    root.querySelectorAll("[data-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.getAttribute("data-key");
+        if (k === "Clear") this._pinValue = "";
+        else if (k === "⌫") this._pinValue = this._pinValue.slice(0, -1);
+        else this._pinValue += k;
+        this._render();
+      });
+    });
+
+    root.querySelector("#pin-cancel")?.addEventListener("click", () => {
+      this._showPinModal = false;
+      this._pinValue = "";
+      this._pinError = "";
+      this._render();
+    });
+
+    root.querySelector("#pin-submit")?.addEventListener("click", () => this._submitPin());
 
     root.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {

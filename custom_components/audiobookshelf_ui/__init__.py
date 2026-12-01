@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,14 @@ from .api import (
     UserContext,
     abs_request,
     async_get_or_create_secret,
+    get_explicit_policy,
     resolve_user_context,
     resolve_user_contexts,
     sign_cover_url,
     sign_stream_url,
+    sign_unlock_token,
     verify_signed_params,
+    verify_unlock_token,
 )
 from .const import DOMAIN
 
@@ -34,7 +38,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.3.0"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.4.0"
 
 
 async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
@@ -81,6 +85,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if not hass.data.get(_WS_KEY):
         websocket_api.async_register_command(hass, ws_me)
+        websocket_api.async_register_command(hass, ws_unlock_explicit)
         websocket_api.async_register_command(hass, ws_home)
         websocket_api.async_register_command(hass, ws_continue_listening)
         websocket_api.async_register_command(hass, ws_library_items)
@@ -112,10 +117,32 @@ def _require_context(
             msg_id,
             "unmapped_user",
             "This Home Assistant user is not mapped to an Audiobookshelf account. "
-            "Open Settings → Devices & Services → Audiobookshelf Plus → Configure to map this user.",
+            "Open Settings → Devices & Services → Audiobookshelf Plus → Configure "
+            "or Audiobookshelf UI → Configure to map this user.",
         )
         return None
     return ctx
+
+
+async def _should_filter_explicit(
+    hass: HomeAssistant, ha_user_id: str | None, unlock_token: str | None
+) -> tuple[bool, bool, bool]:
+    """Return (hide_explicit_active, policy_enabled, can_unlock)."""
+    policy_enabled, pin = get_explicit_policy(hass, ha_user_id)
+    if not policy_enabled:
+        return False, False, False
+    if unlock_token:
+        secret = await async_get_or_create_secret(hass)
+        if verify_unlock_token(secret, ha_user_id, unlock_token):
+            return False, True, bool(pin)
+    return True, True, bool(pin)
+
+
+def _is_explicit_item(raw: dict[str, Any]) -> bool:
+    """Return True if an Audiobookshelf libraryItem is marked explicit."""
+    media = raw.get("media") or {}
+    meta = media.get("metadata") or {}
+    return bool(meta.get("explicit"))
 
 
 def _extract_progress_map(me_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -182,6 +209,7 @@ def _normalize_item(
         "media_type": raw.get("mediaType") or "book",
         "title": title,
         "author": author,
+        "explicit": bool(meta.get("explicit")),
         "episode_id": episode_id,
         "episode_title": episode_title,
         "duration": duration,
@@ -197,8 +225,44 @@ def _normalize_item(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/unlock_explicit",
+        vol.Required("pin"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_unlock_explicit(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Verify the predefined PIN and return a session-scoped explicit-unlock token."""
+    user = connection.user
+    ha_user_id = user.id if user else None
+    _, configured_pin = get_explicit_policy(hass, ha_user_id)
+    submitted_pin = str(msg.get("pin") or "").strip()
+
+    if not configured_pin:
+        connection.send_error(
+            msg["id"],
+            "pin_not_configured",
+            "No unlock PIN is configured in Audiobookshelf UI settings.",
+        )
+        return
+
+    if not hmac.compare_digest(submitted_pin, configured_pin):
+        connection.send_error(msg["id"], "invalid_pin", "Incorrect unlock code.")
+        return
+
+    secret = await async_get_or_create_secret(hass)
+    token = sign_unlock_token(secret, ha_user_id or "")
+    connection.send_result(msg["id"], {"unlock_token": token})
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/me",
         vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
@@ -207,7 +271,7 @@ async def ws_me(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return mapping status, available profiles, and libraries for the logged-in HA user."""
+    """Return mapping status, available profiles, and visible libraries."""
     user = connection.user
     ha_user_id = user.id if user else None
     contexts = resolve_user_contexts(hass, ha_user_id)
@@ -225,6 +289,9 @@ async def ws_me(
 
     requested_aid = msg.get("abs_user_id")
     ctx = next((c for c in contexts if c.abs_user_id == requested_aid), contexts[0])
+    hide_explicit, policy_enabled, can_unlock = await _should_filter_explicit(
+        hass, ha_user_id, msg.get("unlock_token")
+    )
 
     try:
         libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
@@ -235,16 +302,33 @@ async def ws_me(
         connection.send_error(msg["id"], "abs_error", f"Failed to connect to Audiobookshelf: {err}")
         return
 
-    libraries = [
-        {
-            "id": lib.get("id"),
-            "name": lib.get("name"),
-            "media_type": lib.get("mediaType"),
-            "icon": lib.get("icon"),
-        }
-        for lib in (libs_resp.get("libraries") or [])
-        if lib.get("id")
-    ]
+    libraries = []
+    for lib in libs_resp.get("libraries") or []:
+        lib_id = lib.get("id")
+        if not lib_id:
+            continue
+        if hide_explicit:
+            try:
+                sample = await abs_request(
+                    hass,
+                    ctx,
+                    "GET",
+                    f"/api/libraries/{lib_id}/items",
+                    params={"limit": 50, "page": 0},
+                )
+                results = (sample or {}).get("results") or []
+                if not any(not _is_explicit_item(it) for it in results):
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+        libraries.append(
+            {
+                "id": lib_id,
+                "name": lib.get("name"),
+                "media_type": lib.get("mediaType"),
+                "icon": lib.get("icon"),
+            }
+        )
 
     connection.send_result(
         msg["id"],
@@ -254,6 +338,9 @@ async def ws_me(
             "ha_user_name": user.name if user else ctx.username,
             "abs_username": ctx.username,
             "abs_user_id": ctx.abs_user_id,
+            "explicit_locked": hide_explicit,
+            "explicit_policy": policy_enabled,
+            "can_unlock_explicit": can_unlock,
             "available_users": [
                 {"abs_user_id": c.abs_user_id, "username": c.username} for c in contexts
             ],
@@ -266,6 +353,7 @@ async def ws_me(
     {
         vol.Required("type"): f"{DOMAIN}/home",
         vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
         vol.Optional("library_ids", default=[]): [str],
     }
 )
@@ -280,6 +368,9 @@ async def ws_home(
     if ctx is None:
         return
 
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
     secret = await async_get_or_create_secret(hass)
     try:
         in_prog = await abs_request(hass, ctx, "GET", "/api/me/items-in-progress")
@@ -294,6 +385,8 @@ async def ws_home(
 
     progress_map = _extract_progress_map(me_data or {})
     raw_in_prog = (in_prog or {}).get("libraryItems") or []
+    if hide_explicit:
+        raw_in_prog = [it for it in raw_in_prog if not _is_explicit_item(it)]
     continue_items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_in_prog]
 
     recent_raw: list[dict[str, Any]] = []
@@ -304,9 +397,12 @@ async def ws_home(
                 ctx,
                 "GET",
                 f"/api/libraries/{lib_id}/items",
-                params={"limit": 8, "page": 0, "sort": "addedAt", "desc": 1},
+                params={"limit": 12, "page": 0, "sort": "addedAt", "desc": 1},
             )
-            recent_raw.extend((lib_resp or {}).get("results") or [])
+            results = (lib_resp or {}).get("results") or []
+            if hide_explicit:
+                results = [it for it in results if not _is_explicit_item(it)]
+            recent_raw.extend(results)
         except Exception:  # noqa: BLE001
             continue
 
@@ -332,6 +428,7 @@ async def ws_home(
     {
         vol.Required("type"): f"{DOMAIN}/continue_listening",
         vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
@@ -345,6 +442,9 @@ async def ws_continue_listening(
     if ctx is None:
         return
 
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
     secret = await async_get_or_create_secret(hass)
     try:
         in_prog = await abs_request(hass, ctx, "GET", "/api/me/items-in-progress")
@@ -358,6 +458,8 @@ async def ws_continue_listening(
 
     progress_map = _extract_progress_map(me_data or {})
     raw_items = (in_prog or {}).get("libraryItems") or []
+    if hide_explicit:
+        raw_items = [it for it in raw_items if not _is_explicit_item(it)]
     items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_items]
     connection.send_result(msg["id"], {"items": items})
 
@@ -366,6 +468,7 @@ async def ws_continue_listening(
     {
         vol.Required("type"): f"{DOMAIN}/library_items",
         vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
         vol.Required("library_id"): str,
         vol.Optional("search", default=""): str,
         vol.Optional("limit", default=30): int,
@@ -383,6 +486,9 @@ async def ws_library_items(
     if ctx is None:
         return
 
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
     secret = await async_get_or_create_secret(hass)
     library_id = msg["library_id"]
     search = (msg.get("search") or "").strip()
@@ -404,6 +510,8 @@ async def ws_library_items(
                 for entry in (data.get("book") or []) + (data.get("podcast") or [])
                 if isinstance(entry, dict) and entry.get("libraryItem")
             ]
+            if hide_explicit:
+                raw_items = [it for it in raw_items if not _is_explicit_item(it)]
             total = len(raw_items)
         else:
             data = await abs_request(
@@ -415,6 +523,8 @@ async def ws_library_items(
             )
             raw_items = (data or {}).get("results") or []
             total = int((data or {}).get("total") or len(raw_items))
+            if hide_explicit:
+                raw_items = [it for it in raw_items if not _is_explicit_item(it)]
     except AbsApiError as err:
         connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
         return
@@ -431,6 +541,7 @@ async def ws_library_items(
     {
         vol.Required("type"): f"{DOMAIN}/item",
         vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
         vol.Required("item_id"): str,
     }
 )
@@ -445,6 +556,9 @@ async def ws_item(
     if ctx is None:
         return
 
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
     secret = await async_get_or_create_secret(hass)
     try:
         raw = await abs_request(
@@ -459,6 +573,10 @@ async def ws_item(
         return
     except Exception as err:  # noqa: BLE001
         connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    if hide_explicit and _is_explicit_item(raw):
+        connection.send_error(msg["id"], "explicit_blocked", "Explicit content is hidden on this display.")
         return
 
     item = _normalize_item(raw, secret, ctx)
@@ -489,6 +607,7 @@ async def ws_item(
     {
         vol.Required("type"): f"{DOMAIN}/play",
         vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
         vol.Required("item_id"): str,
         vol.Optional("episode_id"): vol.Any(str, None),
     }
@@ -504,11 +623,26 @@ async def ws_play(
     if ctx is None:
         return
 
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
     secret = await async_get_or_create_secret(hass)
     item_id = msg["item_id"]
     episode_id = msg.get("episode_id")
-    path = f"/api/items/{item_id}/play/{episode_id}" if episode_id else f"/api/items/{item_id}/play"
 
+    if hide_explicit:
+        try:
+            check_raw = await abs_request(hass, ctx, "GET", f"/api/items/{item_id}")
+            if _is_explicit_item(check_raw):
+                connection.send_error(
+                    msg["id"], "explicit_blocked", "Explicit content is hidden on this display."
+                )
+                return
+        except AbsApiError as err:
+            connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+            return
+
+    path = f"/api/items/{item_id}/play/{episode_id}" if episode_id else f"/api/items/{item_id}/play"
     payload = {
         "deviceInfo": {
             "clientName": "Home Assistant UI",

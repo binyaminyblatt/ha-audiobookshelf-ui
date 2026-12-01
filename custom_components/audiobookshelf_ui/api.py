@@ -18,11 +18,14 @@ from homeassistant.helpers.storage import Store
 
 from .const import (
     ABS_PLUS_DOMAIN,
+    CONF_EXPLICIT_PIN,
+    CONF_HIDE_EXPLICIT_USERS,
     CONF_LINKED_USERS,
     CONF_MAPPINGS,
     DOMAIN,
     HTTP_TIMEOUT_SECONDS,
     SIGNED_URL_TTL_SECONDS,
+    UNLOCK_TOKEN_TTL_SECONDS,
 )
 
 _STORAGE_KEY = f"{DOMAIN}.secret"
@@ -57,6 +60,17 @@ def _get_plus_config(
     return "", "", {}, ""
 
 
+def get_explicit_policy(hass: HomeAssistant, ha_user_id: str | None) -> tuple[bool, str]:
+    """Return (should_hide_explicit, configured_pin) for the given HA user."""
+    for ui_entry in hass.config_entries.async_entries(DOMAIN):
+        hidden_users = ui_entry.options.get(CONF_HIDE_EXPLICIT_USERS) or []
+        pin = str(ui_entry.options.get(CONF_EXPLICIT_PIN) or "").strip()
+        if ha_user_id and ha_user_id in hidden_users:
+            return True, pin
+        return False, pin
+    return False, ""
+
+
 async def async_fetch_abs_users(hass: HomeAssistant) -> dict[str, dict[str, str]]:
     """Fetch all Audiobookshelf users (and their legacy tokens) using the admin key."""
     base_url, admin_key, _, _ = _get_plus_config(hass)
@@ -88,13 +102,7 @@ async def async_fetch_abs_users(hass: HomeAssistant) -> dict[str, dict[str, str]
 
 
 def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[UserContext]:
-    """Return all Audiobookshelf profiles mapped to the given Home Assistant user ID.
-
-    Combines:
-    1. Custom many-to-many rules configured in audiobookshelf_ui options
-       (supporting multiple HA users -> 1 ABS user, legacy tokens, and manual keys).
-    2. Direct linked_users mappings from audiobookshelf_plus.
-    """
+    """Return all Audiobookshelf profiles mapped to the given Home Assistant user ID."""
     if not ha_user_id:
         return []
 
@@ -160,11 +168,7 @@ def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[U
 def resolve_user_context(
     hass: HomeAssistant, ha_user_id: str | None, abs_user_id: str | None = None
 ) -> UserContext | None:
-    """Resolve the Audiobookshelf token for the given Home Assistant user ID.
-
-    Strictly returns None if the user is not explicitly mapped — never falls back
-    to a default user. If abs_user_id is provided, it must belong to ha_user_id.
-    """
+    """Resolve the Audiobookshelf token for the given Home Assistant user ID."""
     contexts = resolve_user_contexts(hass, ha_user_id)
     if not contexts:
         return None
@@ -177,7 +181,7 @@ def resolve_user_context(
 
 
 async def async_get_or_create_secret(hass: HomeAssistant) -> bytes:
-    """Load or generate the HMAC secret used to sign cover/stream URLs."""
+    """Load or generate the HMAC secret used to sign cover/stream/unlock tokens."""
     domain_data = hass.data.setdefault(DOMAIN, {})
     if "secret" in domain_data:
         return domain_data["secret"]
@@ -222,6 +226,21 @@ def verify_signed_params(
         return False
     expected = _compute_sig(secret, kind, target, uid, aid, exp)
     return hmac.compare_digest(expected, sig)
+
+
+def sign_unlock_token(secret: bytes, uid: str) -> str:
+    """Create a short-lived HMAC token authorizing explicit content for one session."""
+    exp = int(time.time()) + UNLOCK_TOKEN_TTL_SECONDS
+    sig = _compute_sig(secret, "unlock", "explicit", uid, "-", exp)
+    return f"{exp}.{sig}"
+
+
+def verify_unlock_token(secret: bytes, uid: str | None, token: str | None) -> bool:
+    """Verify a session unlock token for explicit content."""
+    if not uid or not token or "." not in token:
+        return False
+    exp_raw, sig = token.split(".", 1)
+    return verify_signed_params(secret, "unlock", "explicit", uid, "-", exp_raw, sig)
 
 
 def sign_cover_url(secret: bytes, item_id: str, uid: str, aid: str) -> str:
