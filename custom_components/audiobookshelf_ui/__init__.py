@@ -1827,6 +1827,20 @@ async def _voice_find_item(
     return matches[0] if matches else None
 
 
+def _resolve_service_user_context(
+    hass: HomeAssistant, ha_uid: str | None, username: str | None
+) -> UserContext | None:
+    """Resolve user context for service calls, honoring explicit username first."""
+    if username:
+        ctx = resolve_voice_user_context(hass, str(username))
+        if ctx is not None:
+            return ctx
+    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
+    if ctx is None:
+        ctx = resolve_voice_user_context(hass, username)
+    return ctx
+
+
 async def async_handle_search(
     hass: HomeAssistant, call: ServiceCall
 ) -> dict[str, Any]:
@@ -1837,9 +1851,7 @@ async def async_handle_search(
     username = call.data.get("user")
     ha_uid = call.context.user_id
 
-    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
-    if ctx is None:
-        ctx = resolve_voice_user_context(hass, username)
+    ctx = _resolve_service_user_context(hass, ha_uid, username)
     if ctx is None:
         return {"results": [], "continue_listening": [], "error": "No mapped Audiobookshelf user found."}
 
@@ -1909,9 +1921,7 @@ async def async_handle_search_and_play(
     username = call.data.get("user")
     ha_uid = call.context.user_id
 
-    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
-    if ctx is None:
-        ctx = resolve_voice_user_context(hass, username)
+    ctx = _resolve_service_user_context(hass, ha_uid, username)
     if ctx is None:
         return {"found": False, "error": "No mapped Audiobookshelf user found."}
 
@@ -1976,9 +1986,7 @@ async def async_handle_open_page(
         hass.bus.async_fire(f"{DOMAIN}_command", cmd)
         return {"opened": True, "kind": kind}
 
-    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
-    if ctx is None:
-        ctx = resolve_voice_user_context(hass, username)
+    ctx = _resolve_service_user_context(hass, ha_uid, username)
     if ctx is None:
         return {"opened": False, "error": "No mapped Audiobookshelf user found."}
 
