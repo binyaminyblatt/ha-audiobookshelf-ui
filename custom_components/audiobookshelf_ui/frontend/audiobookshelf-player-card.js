@@ -28,6 +28,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._libObserver = null;
     this._renderedTab = null;
     this._searchQuery = "";
+    this._selectedAuthorId = null;
     this._searchTimer = null;
     this._podcastDetail = null;
     this._detailItem = null;
@@ -413,7 +414,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._render();
     }
     try {
-      const res = await this._hass.callWS({
+      const libPayload = {
         type: "audiobookshelf_ui/library_items",
         abs_user_id: this._selectedAbsUserId,
         unlock_token: this._unlockToken,
@@ -421,7 +422,21 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         search: this._searchQuery,
         limit: 24,
         page,
-      });
+      };
+      if (this._selectedAuthorId) {
+        libPayload.author_id = this._selectedAuthorId;
+      }
+      let res;
+      try {
+        res = await this._hass.callWS(libPayload);
+      } catch (libErr) {
+        if (libErr?.code === "invalid_format" && libPayload.author_id) {
+          delete libPayload.author_id;
+          res = await this._hass.callWS(libPayload);
+        } else {
+          throw libErr;
+        }
+      }
       const fetched = res.items || [];
       if (append) {
         const seen = new Set(this._libraryItems.map((i) => i.id));
@@ -1872,7 +1887,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   _renderAuthorCard(author, idx) {
     return `
-      <div class="book-card author-card" data-author-name="${this._escape(author.name)}">
+      <div class="book-card author-card" data-author-id="${this._escape(author.id || "")}" data-author-name="${this._escape(author.name)}" data-library-id="${this._escape(author.library_id || "")}">
         <div class="cover-wrap" style="display:flex;align-items:center;justify-content:center;background:#162033;">
           ${
             author.image_url
@@ -1955,6 +1970,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     root.querySelectorAll("[data-lib]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this._selectedLibraryId = btn.getAttribute("data-lib");
+        this._selectedAuthorId = null;
         this._loadLibraryItems(0);
       });
     });
@@ -1963,6 +1979,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     if (searchInput) {
       searchInput.addEventListener("input", (e) => {
         this._searchQuery = e.target.value;
+        this._selectedAuthorId = null;
         clearTimeout(this._searchTimer);
         this._searchTimer = setTimeout(() => this._loadLibraryItems(0), 350);
       });
@@ -1993,7 +2010,11 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     root.querySelectorAll(".author-card").forEach((card) => {
       card.addEventListener("click", () => {
         const name = card.getAttribute("data-author-name") || "";
-        if (!name) return;
+        const authorId = card.getAttribute("data-author-id") || "";
+        const libId = card.getAttribute("data-library-id") || "";
+        if (!name && !authorId) return;
+        if (libId) this._selectedLibraryId = libId;
+        this._selectedAuthorId = authorId || null;
         this._searchQuery = name;
         this._tab = "library";
         this._loadLibraryItems(0);
