@@ -74,6 +74,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._bootstrapRetryTimer = null;
     this._voiceRetryTimer = null;
     this._bootstrapping = false;
+    this._disconnected = false;
     this._clientId = this._getOrCreateClientId();
     this._cmdUnsub = null;
 
@@ -143,7 +144,18 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
   }
 
+  connectedCallback() {
+    this._disconnected = false;
+    if (this._hass && (!this._me || this._error) && !this._bootstrapping && !this._bootstrapRetryTimer) {
+      this._bootstrap();
+    }
+    if (this._hass && !this._cmdUnsub && !this._voiceRetryTimer) {
+      this._subscribeVoiceCommands();
+    }
+  }
+
   disconnectedCallback() {
+    this._disconnected = true;
     this._stopSyncTimer();
     this._clearSleepTimer();
     if (this._bootstrapRetryTimer) {
@@ -188,7 +200,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       if (this._cmdUnsub === sub) {
         this._cmdUnsub = null;
       }
-      if (this.isConnected && !this._voiceRetryTimer) {
+      if (!this._disconnected && !this._voiceRetryTimer) {
         this._voiceRetryTimer = setTimeout(() => {
           this._voiceRetryTimer = null;
           this._subscribeVoiceCommands();
@@ -646,8 +658,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       }
     } catch (err) {
       this._bootstrapRetries += 1;
-      const delayMs = Math.min(15000, 2000 * Math.pow(1.5, Math.min(this._bootstrapRetries - 1, 5)));
-      if (this.isConnected && this._bootstrapRetries <= 25) {
+      const delayMs = Math.min(10000, 2000 * Math.pow(1.4, Math.min(this._bootstrapRetries - 1, 5)));
+      if (!this._disconnected && this._bootstrapRetries <= 40) {
         this._error = `Waiting for Home Assistant / Audiobookshelf… retrying (${this._bootstrapRetries})`;
         this._bootstrapRetryTimer = setTimeout(() => {
           this._bootstrapRetryTimer = null;
