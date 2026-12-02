@@ -1326,6 +1326,65 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     return idx >= 0 ? this._session.chapters[idx].title || "" : "";
   }
 
+  _fallbackCoverDataUri(title = "", author = "") {
+    const cleanTitle = String(title || "Untitled").trim() || "Untitled";
+    const cleanAuthor = String(author || "").trim();
+    const palettes = [
+      ["#1e3a5f", "#0f172a", "#93c5fd"],
+      ["#14532d", "#052e16", "#86efac"],
+      ["#4c1d95", "#1e1b4b", "#c4b5fd"],
+      ["#7c2d12", "#271007", "#fdba74"],
+      ["#701a3c", "#2a0817", "#f9a8d4"],
+      ["#1e293b", "#090d16", "#7dd3fc"],
+    ];
+    let hash = 0;
+    for (let i = 0; i < cleanTitle.length; i += 1) {
+      hash = (hash * 31 + cleanTitle.charCodeAt(i)) >>> 0;
+    }
+    const [c1, c2, accent] = palettes[hash % palettes.length];
+    const words = cleanTitle.split(/\s+/);
+    const lines = [];
+    let cur = "";
+    for (const w of words) {
+      if ((cur + " " + w).trim().length <= 15) {
+        cur = (cur + " " + w).trim();
+      } else {
+        if (cur) lines.push(cur);
+        cur = w.length > 15 ? `${w.slice(0, 14)}…` : w;
+      }
+      if (lines.length === 4) break;
+    }
+    if (cur && lines.length < 4) lines.push(cur);
+    const escXml = (s) =>
+      String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    const startY = 190 - ((lines.length - 1) * 34) / 2;
+    const titleSvg = lines
+      .map(
+        (ln, idx) =>
+          `<text x="210" y="${startY + idx * 36}" text-anchor="middle" fill="#f8fafc" font-family="system-ui,-apple-system,sans-serif" font-size="27" font-weight="700">${escXml(ln)}</text>`
+      )
+      .join("");
+    const authorClip =
+      cleanAuthor.length > 26 ? `${cleanAuthor.slice(0, 25)}…` : cleanAuthor;
+    const authorSvg = authorClip
+      ? `<text x="210" y="346" text-anchor="middle" fill="${accent}" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="500">${escXml(authorClip)}</text>`
+      : "";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs><rect width="400" height="400" fill="url(#g)"/><rect x="0" y="0" width="18" height="400" fill="rgba(0,0,0,0.28)"/><rect x="26" y="18" width="356" height="364" rx="10" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="2"/><line x1="80" y1="92" x2="340" y2="92" stroke="${accent}" stroke-opacity="0.45" stroke-width="2"/>${titleSvg}${authorSvg}</svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+
+  _coverImgTag(coverUrl, title, author, cls = "", lazy = false) {
+    const fallback = this._fallbackCoverDataUri(title, author);
+    const src = coverUrl || fallback;
+    const clsAttr = cls ? ` class="${cls}"` : "";
+    const lazyAttr = lazy ? ` loading="lazy"` : "";
+    return `<img${clsAttr} src="${this._escape(src)}" data-fallback-cover="${this._escape(fallback)}"${lazyAttr} alt="" />`;
+  }
+
   _coverIconHtml() {
     if (this._isBuffering) {
       return `<svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9" opacity="0.35"/><path d="M12 3a9 9 0 0 1 9 9"/></svg>`;
@@ -1504,11 +1563,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       <div class="modal-backdrop" id="ctx-backdrop">
         <div class="ctx-card" id="ctx-card">
           <div class="ctx-header">
-            ${
-              item.cover_url
-                ? `<img class="ctx-thumb" src="${this._escape(item.cover_url)}" alt="" />`
-                : `<div class="ctx-thumb"></div>`
-            }
+            ${this._coverImgTag(item.cover_url, item.title, item.author, "ctx-thumb")}
             <div class="ctx-meta">
               <div class="ctx-title">${this._escape(item.title)}</div>
               <div class="ctx-sub">${this._escape(
@@ -1773,7 +1828,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         .cover-wrap img {
           width: 100%;
           height: 100%;
-          object-fit: cover;
+          object-fit: contain;
+          background: #0d111c;
           display: block;
           pointer-events: none;
           -webkit-user-drag: none;
@@ -1873,7 +1929,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           display: block;
           width: min(176px, 34vh);
           height: min(176px, 34vh);
-          object-fit: cover;
+          object-fit: contain;
+          background: #0d111c;
         }
         .cover-placeholder {
           display: flex;
@@ -2072,7 +2129,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           width: 170px;
           height: 170px;
           border-radius: 14px;
-          object-fit: cover;
+          object-fit: contain;
+          background: #0d111c;
           flex-shrink: 0;
           box-shadow: 0 10px 28px rgba(0,0,0,0.45);
         }
@@ -2620,7 +2678,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         <div class="detail-wrap">
           <button class="tab-btn" id="detail-back" style="margin-bottom:14px;">← Back</button>
           <div class="detail-hero">
-            ${it.cover_url ? `<img class="detail-cover" src="${this._escape(it.cover_url)}" alt="" />` : ""}
+            ${this._coverImgTag(it.cover_url, it.title, it.author, "detail-cover")}
             <div class="detail-info">
               <h2 class="detail-title">${this._escape(it.title)}</h2>
               ${it.subtitle ? `<div class="detail-sub">${this._escape(it.subtitle)}</div>` : ""}
@@ -2732,11 +2790,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
               <button class="ctrl-btn compact" data-skip="-10">-10s</button>
             </div>
             <button class="cover-play-btn ${this._isPlaying ? "playing" : ""}" id="btn-play-toggle" title="${this._isPlaying ? "Pause" : "Play"}">
-              ${
-                this._session.cover_url
-                  ? `<img class="player-cover" src="${this._escape(this._session.cover_url)}" alt="" />`
-                  : `<div class="player-cover cover-placeholder">🎧</div>`
-              }
+              ${this._coverImgTag(this._session.cover_url, this._session.title, this._session.author, "player-cover")}
               <span class="cover-play-overlay" id="cover-play-icon">${this._coverIconHtml()}</span>
             </button>
             <div class="side-controls">
@@ -2789,7 +2843,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     const miniBar =
       this._session && this._tab !== "player"
         ? `<div class="mini-bar" id="mini-bar">
-            ${this._session.cover_url ? `<img src="${this._escape(this._session.cover_url)}" alt="" />` : ""}
+            ${this._coverImgTag(this._session.cover_url, this._session.title, this._session.author)}
             <div class="mini-info">
               <div class="mini-title">${this._escape(this._session.title)}</div>
               <div class="book-author">${this._escape(this._session.author)}</div>
@@ -2828,6 +2882,15 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         ${this._renderContextMenu()}
       </div>
     `;
+
+    root.querySelectorAll("img[data-fallback-cover]").forEach((img) => {
+      img.addEventListener("error", () => {
+        const fb = img.dataset.fallbackCover;
+        if (fb && img.src !== fb) {
+          img.src = fb;
+        }
+      });
+    });
 
     this._attachListeners();
     this._renderedTab = this._tab;
@@ -2886,7 +2949,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     return `
       <div class="book-card" data-source="${source}" data-idx="${idx}">
         <div class="cover-wrap">
-          ${item.cover_url ? `<img src="${this._escape(item.cover_url)}" loading="lazy" alt="" />` : ""}
+          ${this._coverImgTag(item.cover_url, item.title, item.author, "", true)}
           ${pct > 0 ? `<div class="prog-badge">${pct}%</div>` : ""}
           ${pct > 0 ? `<div class="prog-bar"><div class="prog-fill" style="width:${pct}%"></div></div>` : ""}
         </div>
