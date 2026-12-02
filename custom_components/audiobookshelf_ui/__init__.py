@@ -42,7 +42,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.5"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.7"
 _SVC_KEY = f"{DOMAIN}_svc_registered"
 _PENDING_CMD_KEY = f"{DOMAIN}_pending_cmd"
 
@@ -97,6 +97,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         websocket_api.async_register_command(hass, ws_continue_listening)
         websocket_api.async_register_command(hass, ws_library_items)
         websocket_api.async_register_command(hass, ws_item)
+        websocket_api.async_register_command(hass, ws_author)
+        websocket_api.async_register_command(hass, ws_series)
         websocket_api.async_register_command(hass, ws_play)
         websocket_api.async_register_command(hass, ws_sync)
         websocket_api.async_register_command(hass, ws_remove_continue)
@@ -450,6 +452,7 @@ async def ws_home(
                     norm_entities.append(
                         {
                             "id": au_id,
+                            "library_id": lib_id,
                             "name": str(au.get("name") or "Unknown"),
                             "num_books": int(au.get("numBooks") or 0),
                             "image_url": sign_author_url(
@@ -574,6 +577,7 @@ async def ws_continue_listening(
         vol.Optional("unlock_token"): vol.Any(str, None),
         vol.Required("library_id"): str,
         vol.Optional("search", default=""): str,
+        vol.Optional("author_id"): vol.Any(str, None),
         vol.Optional("limit", default=30): int,
         vol.Optional("page", default=0): int,
     }
@@ -595,12 +599,29 @@ async def ws_library_items(
     secret = await async_get_or_create_secret(hass)
     library_id = msg["library_id"]
     search = (msg.get("search") or "").strip()
+    author_id = (msg.get("author_id") or "").strip() or None
     limit = max(1, min(100, msg["limit"]))
     page = max(0, msg["page"])
 
     try:
         me_data = await abs_request(hass, ctx, "GET", "/api/me")
-        if search:
+        if author_id:
+            au_data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/authors/{author_id}",
+                params={"include": "items"},
+            )
+            raw_items = [
+                it
+                for it in (au_data or {}).get("libraryItems") or []
+                if isinstance(it, dict) and it.get("id")
+            ]
+            if hide_explicit:
+                raw_items = [it for it in raw_items if not _is_explicit_item(it)]
+            total = len(raw_items)
+        elif search:
             data = await abs_request(
                 hass,
                 ctx,
@@ -608,11 +629,36 @@ async def ws_library_items(
                 f"/api/libraries/{library_id}/search",
                 params={"q": search, "limit": limit},
             )
-            raw_items = [
-                entry["libraryItem"]
-                for entry in (data.get("book") or []) + (data.get("podcast") or [])
-                if isinstance(entry, dict) and entry.get("libraryItem")
-            ]
+            raw_items: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for entry in (data.get("book") or []) + (data.get("podcast") or []):
+                it = entry.get("libraryItem") if isinstance(entry, dict) else None
+                if isinstance(it, dict) and it.get("id") and it["id"] not in seen_ids:
+                    raw_items.append(it)
+                    seen_ids.add(it["id"])
+            for au_entry in (data.get("authors") or [])[:3]:
+                au_id = au_entry.get("id") if isinstance(au_entry, dict) else None
+                if not au_id:
+                    continue
+                try:
+                    au_data = await abs_request(
+                        hass,
+                        ctx,
+                        "GET",
+                        f"/api/authors/{au_id}",
+                        params={"include": "items"},
+                    )
+                    for it in (au_data or {}).get("libraryItems") or []:
+                        if isinstance(it, dict) and it.get("id") and it["id"] not in seen_ids:
+                            raw_items.append(it)
+                            seen_ids.add(it["id"])
+                except Exception:  # noqa: BLE001
+                    pass
+            for ser_entry in (data.get("series") or [])[:3]:
+                for it in (ser_entry.get("books") if isinstance(ser_entry, dict) else None) or []:
+                    if isinstance(it, dict) and it.get("id") and it["id"] not in seen_ids:
+                        raw_items.append(it)
+                        seen_ids.add(it["id"])
             if hide_explicit:
                 raw_items = [it for it in raw_items if not _is_explicit_item(it)]
             total = len(raw_items)
@@ -688,15 +734,37 @@ async def ws_item(
     narrators = meta.get("narrators") or []
     series_list = meta.get("series") or []
     series_parts = []
+    structured_series = []
     for s in series_list:
         if isinstance(s, dict) and s.get("name"):
             seq = s.get("sequence")
-            series_parts.append(f"{s['name']} #{seq}" if seq else str(s["name"]))
+            seq_str = str(seq) if seq not in (None, "") else None
+            series_parts.append(f"{s['name']} #{seq_str}" if seq_str else str(s["name"]))
+            structured_series.append(
+                {
+                    "id": str(s.get("id") or ""),
+                    "name": str(s["name"]),
+                    "sequence": seq_str,
+                }
+            )
+    structured_authors = [
+        {"id": str(a.get("id") or ""), "name": str(a["name"])}
+        for a in (meta.get("authors") or [])
+        if isinstance(a, dict) and a.get("name")
+    ]
+    if not structured_authors and item.get("author"):
+        structured_authors = [
+            {"id": "", "name": part.strip()}
+            for part in str(item["author"]).split(",")
+            if part.strip()
+        ]
     item["subtitle"] = meta.get("subtitle") or ""
     item["narrator"] = meta.get("narratorName") or (
         ", ".join(str(n) for n in narrators if n) if isinstance(narrators, list) else ""
     )
+    item["authors"] = structured_authors
     item["series"] = ", ".join(series_parts) or (meta.get("seriesName") or "")
+    item["series_list"] = structured_series
     item["genres"] = meta.get("genres") or []
     item["published_year"] = meta.get("publishedYear") or ""
     item["publisher"] = meta.get("publisher") or ""
@@ -720,6 +788,139 @@ async def ws_item(
         for ep in (media.get("episodes") or [])
     ]
     connection.send_result(msg["id"], {"item": item})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/author",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
+        vol.Required("author_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_author(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Get author details and all books by that author."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
+    secret = await async_get_or_create_secret(hass)
+    author_id = msg["author_id"]
+    try:
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        au_data = await abs_request(
+            hass,
+            ctx,
+            "GET",
+            f"/api/authors/{author_id}",
+            params={"include": "items"},
+        )
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    raw_items = [
+        it
+        for it in (au_data or {}).get("libraryItems") or []
+        if isinstance(it, dict) and it.get("id")
+    ]
+    if hide_explicit:
+        raw_items = [it for it in raw_items if not _is_explicit_item(it)]
+
+    progress_map = _extract_progress_map(me_data or {})
+    items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_items]
+    author_info = {
+        "id": str((au_data or {}).get("id") or author_id),
+        "name": str((au_data or {}).get("name") or "Unknown Author"),
+        "description": str((au_data or {}).get("description") or ""),
+        "num_books": len(items),
+        "image_url": sign_author_url(secret, author_id, ctx.ha_user_id, ctx.abs_user_id)
+        if (au_data or {}).get("imagePath")
+        else None,
+    }
+    connection.send_result(msg["id"], {"author": author_info, "items": items})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/series",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
+        vol.Required("library_id"): str,
+        vol.Required("series_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_series(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Get series details and all books in that series in sequence order."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
+    secret = await async_get_or_create_secret(hass)
+    library_id = msg["library_id"]
+    series_id = msg["series_id"]
+    try:
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        ser_data = await abs_request(
+            hass,
+            ctx,
+            "GET",
+            f"/api/libraries/{library_id}/series/{series_id}",
+        )
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    raw_books = [
+        b
+        for b in (ser_data or {}).get("books") or []
+        if isinstance(b, dict) and b.get("id")
+    ]
+    if hide_explicit:
+        raw_books = [b for b in raw_books if not _is_explicit_item(b)]
+    raw_books.sort(key=lambda b: _series_seq_num(b, series_id))
+
+    progress_map = _extract_progress_map(me_data or {})
+    items = []
+    for b in raw_books:
+        norm = _normalize_item(b, secret, ctx, progress_map)
+        meta = (b.get("media") or {}).get("metadata") or {}
+        for s in meta.get("series") or []:
+            if isinstance(s, dict) and s.get("id") == series_id and s.get("sequence") not in (None, ""):
+                norm["series_name"] = f"Book #{s['sequence']}"
+                break
+        items.append(norm)
+
+    series_info = {
+        "id": str((ser_data or {}).get("id") or series_id),
+        "library_id": library_id,
+        "name": str((ser_data or {}).get("name") or "Series"),
+        "description": str((ser_data or {}).get("description") or ""),
+        "num_books": len(items),
+    }
+    connection.send_result(msg["id"], {"series": series_info, "items": items})
 
 
 @websocket_api.websocket_command(
@@ -969,6 +1170,200 @@ async def ws_remove_continue(
         return
 
     connection.send_result(msg["id"], {"ok": True})
+
+
+_WORD_NUMS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+
+
+def _parse_book_query(query: str) -> tuple[str, int | None]:
+    """Extract (base_query, book_number) from phrases like 'the wheel of time book 1'."""
+    cleaned = re.sub(r"^\s*(?:the|a|an)\s+", "", query.strip(), flags=re.I)
+    m = re.search(
+        r"\b(?:book|part|vol(?:ume)?|number|#)\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+        cleaned,
+        flags=re.I,
+    )
+    if not m:
+        return cleaned, None
+    raw_num = m.group(1).lower()
+    num = int(raw_num) if raw_num.isdigit() else _WORD_NUMS.get(raw_num)
+    base = (cleaned[: m.start()] + " " + cleaned[m.end() :]).strip(" ,:-")
+    return (base or cleaned), num
+
+
+def _series_seq_num(book: dict[str, Any], series_id: str | None = None) -> float:
+    """Extract numeric sequence from a book's series metadata for sorting/matching."""
+    meta = (book.get("media") or {}).get("metadata") or {}
+    for s in meta.get("series") or []:
+        if not isinstance(s, dict):
+            continue
+        if series_id and s.get("id") and s.get("id") != series_id:
+            continue
+        seq = str(s.get("sequence") or "").strip()
+        m = re.search(r"(\d+(?:\.\d+)?)", seq)
+        if m:
+            return float(m.group(1))
+    return 9999.0
+
+
+async def _voice_find_item(
+    hass: HomeAssistant, ctx: UserContext, query: str, hide_explicit: bool
+) -> dict[str, Any] | None:
+    """Search Audiobookshelf libraries for a book, podcast, or series + book number."""
+    base_query, book_num = _parse_book_query(query)
+    try:
+        libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
+    except Exception:  # noqa: BLE001
+        return None
+
+    lib_ids = [lib["id"] for lib in (libs_resp or {}).get("libraries") or [] if lib.get("id")]
+    search_terms = [query.strip()]
+    if base_query.lower() != query.strip().lower():
+        search_terms.append(base_query)
+
+    for lib_id in lib_ids:
+        for term in search_terms:
+            try:
+                data = await abs_request(
+                    hass,
+                    ctx,
+                    "GET",
+                    f"/api/libraries/{lib_id}/search",
+                    params={"q": term, "limit": 10},
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            if book_num is not None and data.get("series"):
+                for ser_entry in data.get("series") or []:
+                    ser = ser_entry.get("series") if isinstance(ser_entry, dict) and "series" in ser_entry else ser_entry
+                    if not isinstance(ser, dict):
+                        continue
+                    ser_id = ser.get("id")
+                    books = list(ser_entry.get("books") or ser.get("books") or [])
+                    if not books and ser_id:
+                        try:
+                            ser_full = await abs_request(
+                                hass, ctx, "GET", f"/api/libraries/{lib_id}/series/{ser_id}"
+                            )
+                            books = list((ser_full or {}).get("books") or [])
+                        except Exception:  # noqa: BLE001
+                            books = []
+                    if hide_explicit:
+                        books = [b for b in books if not _is_explicit_item(b)]
+                    if not books:
+                        continue
+                    books.sort(key=lambda b: _series_seq_num(b, ser_id))
+                    exact = next(
+                        (b for b in books if int(_series_seq_num(b, ser_id)) == book_num),
+                        None,
+                    )
+                    if exact is None and 1 <= book_num <= len(books):
+                        exact = books[book_num - 1]
+                    if exact is not None:
+                        return exact
+
+            for key in ("book", "podcast"):
+                for entry in data.get(key) or []:
+                    it = entry.get("libraryItem") if isinstance(entry, dict) else None
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    if hide_explicit and _is_explicit_item(it):
+                        continue
+                    return it
+
+            if data.get("series"):
+                for ser_entry in data.get("series") or []:
+                    books = list((ser_entry.get("books") if isinstance(ser_entry, dict) else None) or [])
+                    if hide_explicit:
+                        books = [b for b in books if not _is_explicit_item(b)]
+                    if books:
+                        return books[0]
+
+    return None
+
+
+async def async_handle_search_and_play(
+    hass: HomeAssistant, call: ServiceCall
+) -> dict[str, Any]:
+    """Handle audiobookshelf_ui.search_and_play service call."""
+    query = str(call.data.get("query") or "").strip()
+    play = bool(call.data.get("play", True))
+    username = call.data.get("user")
+    ha_uid = call.context.user_id
+
+    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
+    if ctx is None:
+        ctx = resolve_voice_user_context(hass, username)
+    if ctx is None:
+        return {"found": False, "error": "No mapped Audiobookshelf user found."}
+
+    hide_explicit, _ = get_explicit_policy(hass, ctx.ha_user_id)
+    raw_item = await _voice_find_item(hass, ctx, query, hide_explicit)
+    if not raw_item:
+        cmd = {
+            "action": "search",
+            "query": query,
+            "item_id": None,
+            "ts": time.time(),
+        }
+        hass.data[_PENDING_CMD_KEY] = cmd
+        hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+        return {"found": False, "query": query}
+
+    secret = await async_get_or_create_secret(hass)
+    norm = _normalize_item(raw_item, secret, ctx)
+    cmd = {
+        "action": "play" if play else "search",
+        "item_id": norm["id"],
+        "episode_id": norm.get("episode_id"),
+        "title": norm["title"],
+        "author": norm["author"],
+        "query": query,
+        "abs_user_id": ctx.abs_user_id,
+        "ts": time.time(),
+    }
+    hass.data[_PENDING_CMD_KEY] = cmd
+    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+    return {
+        "found": True,
+        "item_id": norm["id"],
+        "title": norm["title"],
+        "author": norm["author"],
+        "action": cmd["action"],
+    }
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/consume_command",
+    }
+)
+@websocket_api.async_response
+async def ws_consume_command(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Consume any pending voice command issued in the last 30 seconds."""
+    cmd = hass.data.pop(_PENDING_CMD_KEY, None)
+    if not cmd or (time.time() - float(cmd.get("ts") or 0)) > 30:
+        connection.send_result(msg["id"], {"command": None})
+        return
+    connection.send_result(msg["id"], {"command": cmd})
 
 
 @websocket_api.websocket_command(

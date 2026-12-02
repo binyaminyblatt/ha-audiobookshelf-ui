@@ -32,6 +32,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._searchTimer = null;
     this._podcastDetail = null;
     this._detailItem = null;
+    this._authorPage = null;
+    this._seriesPage = null;
+    this._tabStack = [];
     this._prevTab = "home";
     this._contextMenu = null; // { item, source }
     this._longPressFired = false;
@@ -460,6 +463,28 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
   }
 
+  _pushNav() {
+    this._tabStack.push({
+      tab: this._tab,
+      detailItem: this._detailItem,
+      authorPage: this._authorPage,
+      seriesPage: this._seriesPage,
+    });
+  }
+
+  _goBack() {
+    const prev = this._tabStack.pop();
+    if (prev) {
+      this._tab = prev.tab;
+      this._detailItem = prev.detailItem;
+      this._authorPage = prev.authorPage;
+      this._seriesPage = prev.seriesPage;
+    } else {
+      this._tab = this._prevTab || "home";
+    }
+    this._render();
+  }
+
   async _openItemOrPlay(item) {
     try {
       const res = await this._hass.callWS({
@@ -468,12 +493,112 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         unlock_token: this._unlockToken,
         item_id: item.id,
       });
+      this._pushNav();
       if (this._tab !== "detail") this._prevTab = this._tab;
       this._detailItem = res.item;
       this._tab = "detail";
       this._render();
     } catch (err) {
       this._error = err?.message || "Failed to load item details.";
+      this._render();
+    }
+  }
+
+  async _openAuthor(authorId, authorName, libraryId = "") {
+    if (!this._hass || (!authorId && !authorName)) return;
+    const libId = libraryId || this._selectedLibraryId || this._me?.libraries?.[0]?.id || "";
+    try {
+      let pageData = null;
+      if (authorId) {
+        try {
+          pageData = await this._hass.callWS({
+            type: "audiobookshelf_ui/author",
+            abs_user_id: this._selectedAbsUserId,
+            unlock_token: this._unlockToken,
+            author_id: authorId,
+          });
+        } catch (err) {
+          if (err?.code !== "unknown_command") throw err;
+        }
+      }
+      if (!pageData) {
+        const res = await this._hass.callWS({
+          type: "audiobookshelf_ui/library_items",
+          abs_user_id: this._selectedAbsUserId,
+          unlock_token: this._unlockToken,
+          library_id: libId,
+          search: authorName || "",
+          limit: 50,
+          page: 0,
+        });
+        const items = res.items || [];
+        pageData = {
+          author: {
+            id: authorId || "",
+            name: authorName || "Author",
+            description: "",
+            num_books: items.length,
+            image_url: null,
+          },
+          items,
+        };
+      }
+      this._pushNav();
+      this._authorPage = pageData;
+      this._tab = "author";
+      this._render();
+    } catch (err) {
+      this._error = err?.message || "Failed to load author.";
+      this._render();
+    }
+  }
+
+  async _openSeries(seriesId, seriesName, libraryId = "") {
+    if (!this._hass || (!seriesId && !seriesName)) return;
+    const libId = libraryId || this._selectedLibraryId || this._me?.libraries?.[0]?.id || "";
+    try {
+      let pageData = null;
+      if (seriesId && libId) {
+        try {
+          pageData = await this._hass.callWS({
+            type: "audiobookshelf_ui/series",
+            abs_user_id: this._selectedAbsUserId,
+            unlock_token: this._unlockToken,
+            library_id: libId,
+            series_id: seriesId,
+          });
+        } catch (err) {
+          if (err?.code !== "unknown_command") throw err;
+        }
+      }
+      if (!pageData) {
+        const res = await this._hass.callWS({
+          type: "audiobookshelf_ui/library_items",
+          abs_user_id: this._selectedAbsUserId,
+          unlock_token: this._unlockToken,
+          library_id: libId,
+          search: seriesName || "",
+          limit: 50,
+          page: 0,
+        });
+        const items = res.items || [];
+        pageData = {
+          series: {
+            id: seriesId || "",
+            library_id: libId,
+            name: seriesName || "Series",
+            description: "",
+            num_books: items.length,
+          },
+          items,
+        };
+      }
+      this._pushNav();
+      this._seriesPage = pageData;
+      this._tab = "series";
+      this._render();
+    } catch (err) {
+      this._error = err?.message || "Failed to load series.";
       this._render();
     }
   }
@@ -1411,6 +1536,40 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           background: rgba(255,255,255,0.08);
           color: #e2e8f0;
         }
+        .meta-btn {
+          font-size: 12px;
+          padding: 4px 11px;
+          border-radius: 999px;
+          background: rgba(99, 102, 241, 0.18);
+          border: 1px solid rgba(129, 140, 248, 0.4);
+          color: #e0e7ff;
+          cursor: pointer;
+          font-family: inherit;
+          transition: background 0.15s, border-color 0.15s;
+        }
+        .meta-btn:hover {
+          background: rgba(99, 102, 241, 0.34);
+          border-color: rgba(165, 180, 252, 0.7);
+        }
+        .subpage-hero {
+          display: flex;
+          gap: 16px;
+          align-items: center;
+          margin-bottom: 16px;
+          flex-wrap: wrap;
+        }
+        .subpage-avatar {
+          width: 84px;
+          height: 84px;
+          border-radius: 50%;
+          object-fit: cover;
+          background: #162033;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 34px;
+          flex-shrink: 0;
+        }
         .detail-synopsis {
           background: rgba(255,255,255,0.04);
           border: 1px solid rgba(255,255,255,0.08);
@@ -1680,10 +1839,47 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const genres = (it.genres || []).slice(0, 5);
       const synopsis = this._stripHtml(it.description || "").trim();
 
+      const authorsList =
+        Array.isArray(it.authors) && it.authors.length
+          ? it.authors
+          : it.author
+          ? it.author
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((name) => ({ id: "", name }))
+          : [];
+      const authorBtnsHtml = authorsList
+        .map(
+          (au) =>
+            `<button class="meta-btn" data-open-author-id="${this._escape(au.id || "")}" data-open-author-name="${this._escape(au.name)}" data-library-id="${this._escape(it.library_id || "")}">👤 ${this._escape(au.name)}</button>`
+        )
+        .join("");
+
+      const seriesList =
+        Array.isArray(it.series_list) && it.series_list.length
+          ? it.series_list
+          : it.series
+          ? it.series
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((raw) => {
+                const m = raw.match(/^(.*?)\s+#(\S+)$/);
+                return m
+                  ? { id: "", name: m[1].trim(), sequence: m[2] }
+                  : { id: "", name: raw, sequence: null };
+              })
+          : [];
+      const seriesBtnsHtml = seriesList
+        .map((ser) => {
+          const label = ser.sequence ? `${ser.name} #${ser.sequence}` : ser.name;
+          return `<button class="meta-btn" data-open-series-id="${this._escape(ser.id || "")}" data-open-series-name="${this._escape(ser.name)}" data-library-id="${this._escape(it.library_id || "")}">📚 ${this._escape(label)}</button>`;
+        })
+        .join("");
+
       const metaTags = [
-        it.author ? `Author: ${it.author}` : "",
         it.narrator ? `Narrator: ${it.narrator}` : "",
-        it.series ? `Series: ${it.series}` : "",
         it.published_year ? `Year: ${it.published_year}` : "",
         it.duration ? `Length: ${this._fmtDurationHuman(it.duration)}` : "",
         pct > 0 && !it.is_finished ? `${pct}% (${this._fmtDurationHuman(remaining)} left)` : "",
@@ -1693,6 +1889,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         .filter(Boolean)
         .map((t) => `<span class="meta-tag">${this._escape(t)}</span>`)
         .join("");
+      const metaRowHtml = `${authorBtnsHtml}${seriesBtnsHtml}${metaTags}`;
 
       const playBtnHtml =
         it.media_type === "podcast" && eps.length
@@ -1752,13 +1949,59 @@ class AudiobookshelfPlayerCard extends HTMLElement {
             <div class="detail-info">
               <h2 class="detail-title">${this._escape(it.title)}</h2>
               ${it.subtitle ? `<div class="detail-sub">${this._escape(it.subtitle)}</div>` : ""}
-              <div class="detail-meta-grid">${metaTags}</div>
+              <div class="detail-meta-grid">${metaRowHtml}</div>
               ${playBtnHtml}
             </div>
           </div>
           ${synopsis ? `<div class="detail-synopsis">${this._escape(synopsis)}</div>` : ""}
           ${epListHtml}
           ${chapListHtml}
+        </div>
+      `;
+    } else if (this._tab === "author" && this._authorPage) {
+      const au = this._authorPage.author || {};
+      const items = this._authorPage.items || [];
+      const bio = this._stripHtml(au.description || "").trim();
+      const cards = items.length
+        ? `<div class="grid">${items.map((it, idx) => this._renderItemCard(it, "author", idx, false)).join("")}</div>`
+        : `<p style="color:#94a3b8;">No books found for this author.</p>`;
+      bodyHtml = `
+        <div class="detail-wrap">
+          <button class="tab-btn" id="subpage-back" style="margin-bottom:14px;">← Back</button>
+          <div class="subpage-hero">
+            ${
+              au.image_url
+                ? `<img class="subpage-avatar" src="${this._escape(au.image_url)}" alt="" />`
+                : `<div class="subpage-avatar">👤</div>`
+            }
+            <div class="detail-info">
+              <h2 class="detail-title">${this._escape(au.name || "Author")}</h2>
+              <div class="detail-sub">${items.length} ${items.length === 1 ? "book" : "books"}</div>
+            </div>
+          </div>
+          ${bio ? `<div class="detail-synopsis">${this._escape(bio)}</div>` : ""}
+          ${cards}
+        </div>
+      `;
+    } else if (this._tab === "series" && this._seriesPage) {
+      const ser = this._seriesPage.series || {};
+      const items = this._seriesPage.items || [];
+      const desc = this._stripHtml(ser.description || "").trim();
+      const cards = items.length
+        ? `<div class="grid">${items.map((it, idx) => this._renderItemCard(it, "series", idx, false)).join("")}</div>`
+        : `<p style="color:#94a3b8;">No books found in this series.</p>`;
+      bodyHtml = `
+        <div class="detail-wrap">
+          <button class="tab-btn" id="subpage-back" style="margin-bottom:14px;">← Back</button>
+          <div class="subpage-hero">
+            <div class="subpage-avatar">📚</div>
+            <div class="detail-info">
+              <h2 class="detail-title">${this._escape(ser.name || "Series")}</h2>
+              <div class="detail-sub">${items.length} ${items.length === 1 ? "book" : "books"} in series</div>
+            </div>
+          </div>
+          ${desc ? `<div class="detail-synopsis">${this._escape(desc)}</div>` : ""}
+          ${cards}
         </div>
       `;
     } else if (this._tab === "player" && this._session) {
@@ -1961,6 +2204,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
     root.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        this._tabStack = [];
         this._tab = btn.getAttribute("data-tab");
         if (this._tab === "home") this._loadHomeData();
         this._render();
@@ -2012,13 +2256,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         const name = card.getAttribute("data-author-name") || "";
         const authorId = card.getAttribute("data-author-id") || "";
         const libId = card.getAttribute("data-library-id") || "";
-        if (!name && !authorId) return;
-        if (libId) this._selectedLibraryId = libId;
-        this._selectedAuthorId = authorId || null;
-        this._searchQuery = name;
-        this._tab = "library";
-        this._loadLibraryItems(0);
-        this._render();
+        this._openAuthor(authorId, name, libId);
       });
     });
 
@@ -2027,6 +2265,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const idx = Number(card.getAttribute("data-idx"));
       let item = null;
       if (src === "cont") item = this._continueItems[idx];
+      else if (src === "author") item = this._authorPage?.items?.[idx] || null;
+      else if (src === "series") item = this._seriesPage?.items?.[idx] || null;
       else if (src.startsWith("shelf:")) {
         const sIdx = Number(src.split(":")[1]);
         item = this._homeShelves?.[sIdx]?.entities?.[idx] || null;
@@ -2129,9 +2369,25 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       if (item) this._removeFromContinueListening(item);
     });
 
-    root.querySelector("#detail-back")?.addEventListener("click", () => {
-      this._tab = this._prevTab || "home";
-      this._render();
+    root.querySelector("#detail-back")?.addEventListener("click", () => this._goBack());
+    root.querySelector("#subpage-back")?.addEventListener("click", () => this._goBack());
+
+    root.querySelectorAll("[data-open-author-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const authorId = btn.getAttribute("data-open-author-id") || "";
+        const authorName = btn.getAttribute("data-open-author-name") || "";
+        const libId = btn.getAttribute("data-library-id") || "";
+        this._openAuthor(authorId, authorName, libId);
+      });
+    });
+
+    root.querySelectorAll("[data-open-series-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const seriesId = btn.getAttribute("data-open-series-id") || "";
+        const seriesName = btn.getAttribute("data-open-series-name") || "";
+        const libId = btn.getAttribute("data-library-id") || "";
+        this._openSeries(seriesId, seriesName, libId);
+      });
     });
 
     root.querySelector("#detail-play-btn")?.addEventListener("click", () => {
