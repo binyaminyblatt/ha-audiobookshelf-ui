@@ -1314,6 +1314,16 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     return idx >= 0 ? this._session.chapters[idx].title || "" : "";
   }
 
+  _coverIconHtml() {
+    if (this._isBuffering) {
+      return `<svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9" opacity="0.35"/><path d="M12 3a9 9 0 0 1 9 9"/></svg>`;
+    }
+    if (this._isPlaying) {
+      return `<svg viewBox="0 0 24 24" width="44" height="44" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`;
+    }
+    return `<svg viewBox="0 0 24 24" width="44" height="44" fill="currentColor"><path d="M7 4.5v15l12.5-7.5L7 4.5z"/></svg>`;
+  }
+
   _updatePlayerDom() {
     const root = this.shadowRoot;
     if (!root || !this._session) return;
@@ -1335,7 +1345,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
     const coverIcon = root.querySelector("#cover-play-icon");
     if (coverIcon) {
-      coverIcon.textContent = this._isBuffering ? "⏳" : this._isPlaying ? "⏸" : "▶";
+      coverIcon.innerHTML = this._coverIconHtml();
     }
     const miniPlay = root.querySelector("#mini-play-toggle");
     if (miniPlay) {
@@ -1867,15 +1877,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           display: flex;
           align-items: center;
           justify-content: center;
-          font-size: 40px;
           color: #fff;
-          background: rgba(15, 23, 42, 0.34);
-          text-shadow: 0 2px 12px rgba(0, 0, 0, 0.75);
+          background: rgba(15, 23, 42, 0.24);
+          filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.85));
           transition: background 0.15s ease, opacity 0.15s ease;
         }
         .cover-play-btn.playing .cover-play-overlay {
-          background: rgba(15, 23, 42, 0.16);
-          opacity: 0.72;
+          background: transparent;
+          opacity: 0.78;
         }
         .player-title {
           font-size: 20px;
@@ -2716,7 +2725,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
                   ? `<img class="player-cover" src="${this._escape(this._session.cover_url)}" alt="" />`
                   : `<div class="player-cover cover-placeholder">🎧</div>`
               }
-              <span class="cover-play-overlay" id="cover-play-icon">${this._isBuffering ? "⏳" : this._isPlaying ? "⏸" : "▶"}</span>
+              <span class="cover-play-overlay" id="cover-play-icon">${this._coverIconHtml()}</span>
             </button>
             <div class="side-controls">
               ${chapters.length ? `<button class="ctrl-btn compact" id="btn-next-chap" title="Next chapter">Ch ⏭</button>` : ""}
