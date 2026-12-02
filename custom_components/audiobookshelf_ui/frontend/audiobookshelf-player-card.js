@@ -150,12 +150,12 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   }
 
   _subscribeVoiceCommands() {
-    if (this._cmdUnsub || !this._hass?.connection?.subscribeEvents) return;
-    this._cmdUnsub = this._hass.connection.subscribeEvents(
-      (ev) => {
-        if (ev?.data) this._applyVoiceCommand(ev.data);
+    if (this._cmdUnsub || !this._hass?.connection?.subscribeMessage) return;
+    this._cmdUnsub = this._hass.connection.subscribeMessage(
+      (cmd) => {
+        if (cmd) this._applyVoiceCommand(cmd);
       },
-      "audiobookshelf_ui_command"
+      { type: "audiobookshelf_ui/subscribe_commands" }
     );
   }
 

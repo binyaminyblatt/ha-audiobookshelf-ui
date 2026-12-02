@@ -43,7 +43,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.9"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.11"
 _SVC_KEY = f"{DOMAIN}_svc_registered"
 _PENDING_CMD_KEY = f"{DOMAIN}_pending_cmd"
 
@@ -108,6 +108,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         websocket_api.async_register_command(hass, ws_remove_continue)
         websocket_api.async_register_command(hass, ws_close_session)
         websocket_api.async_register_command(hass, ws_consume_command)
+        websocket_api.async_register_command(hass, ws_subscribe_commands)
         hass.data[_WS_KEY] = True
 
     if not hass.data.get(_SVC_KEY):
@@ -1597,12 +1598,12 @@ def _parse_book_query(query: str) -> tuple[str, int | None]:
 
 def _build_search_terms(query: str) -> list[str]:
     """Build progressively broader search queries for Audiobookshelf's search endpoint."""
-    raw = query.strip()
+    raw = query.strip().strip("\"'“”‘’").strip()
     if not raw:
         return []
     base_query, _ = _parse_book_query(raw)
     no_edition = _NOISE_EDITION_RE.sub(" ", base_query)
-    no_edition = re.sub(r"[,:;()\[\]]+", " ", no_edition)
+    no_edition = re.sub(r"[,:;()\[\]\"']+", " ", no_edition)
     no_edition = re.sub(r"\s+", " ", no_edition).strip()
 
     candidates: list[str] = [raw]
@@ -1616,6 +1617,15 @@ def _build_search_terms(query: str) -> list[str]:
             prefix = " ".join(words[:prefix_len])
             if prefix.lower() not in {c.lower() for c in candidates}:
                 candidates.append(prefix)
+
+    # Phonetic / STT spelling fallback (e.g. "Airborne" -> "Airborn")
+    stemmed_words = [
+        w[:-1] if len(w) >= 5 and w.lower().endswith("e") else w
+        for w in words
+    ]
+    stemmed = " ".join(stemmed_words).strip()
+    if stemmed and stemmed.lower() not in {c.lower() for c in candidates}:
+        candidates.append(stemmed)
     return candidates
 
 
@@ -2083,6 +2093,26 @@ async def ws_consume_command(
         connection.send_result(msg["id"], {"command": None})
         return
     connection.send_result(msg["id"], {"command": cmd})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/subscribe_commands",
+    }
+)
+@websocket_api.async_response
+async def ws_subscribe_commands(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Subscribe any user (including non-admin kiosk displays) to voice commands."""
+    def _on_event(event: Any) -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], event.data))
+
+    unsub = hass.bus.async_listen(f"{DOMAIN}_command", _on_event)
+    connection.subscriptions[msg["id"]] = unsub
+    connection.send_result(msg["id"])
 
 
 @websocket_api.websocket_command(
