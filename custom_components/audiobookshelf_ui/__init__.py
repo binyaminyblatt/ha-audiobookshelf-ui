@@ -111,6 +111,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[_WS_KEY] = True
 
     if not hass.data.get(_SVC_KEY):
+        async def _svc_search(call: ServiceCall) -> dict[str, Any]:
+            return await async_handle_search(hass, call)
+
         async def _svc_search_and_play(call: ServiceCall) -> dict[str, Any]:
             return await async_handle_search_and_play(hass, call)
 
@@ -122,11 +125,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         hass.services.async_register(
             DOMAIN,
+            "search",
+            _svc_search,
+            schema=vol.Schema(
+                {
+                    vol.Optional("query", default=""): str,
+                    vol.Optional("limit", default=6): vol.All(
+                        vol.Coerce(int), vol.Range(min=1, max=20)
+                    ),
+                    vol.Optional("include_continue", default=False): bool,
+                    vol.Optional("user"): vol.Any(str, None),
+                }
+            ),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+        hass.services.async_register(
+            DOMAIN,
             "search_and_play",
             _svc_search_and_play,
             schema=vol.Schema(
                 {
-                    vol.Required("query"): str,
+                    vol.Optional("query", default=""): str,
+                    vol.Optional("item_id"): vol.Any(str, None),
+                    vol.Optional("episode_id"): vol.Any(str, None),
                     vol.Optional("play", default=True): bool,
                     vol.Optional("user"): vol.Any(str, None),
                 }
@@ -1537,20 +1558,109 @@ _WORD_NUMS = {
 }
 
 
+_NOISE_EDITION_RE = re.compile(
+    r"\b(?:dramatized\s+adaptation|unabridged|abridged|graphic\s*audio|audio\s+edition|audiobook)\b",
+    flags=re.I,
+)
+_PART_OF_RE = re.compile(r"\b(\d+)\s+of\s+(\d+)\b", flags=re.I)
+
+
+def _clean_tokens(text: str) -> list[str]:
+    """Extract lowercase alphanumeric/apostrophe tokens for fuzzy scoring."""
+    return [
+        t
+        for t in re.findall(r"[a-z0-9]+(?:'[a-z0-9]+)?", text.lower())
+        if t not in {"the", "a", "an"}
+    ]
+
+
 def _parse_book_query(query: str) -> tuple[str, int | None]:
-    """Extract (base_query, book_number) from phrases like 'the wheel of time book 1'."""
+    """Extract (base_query, book_number) from phrases like 'the wheel of time book 1' or 'wolf's hour 3 of 3'."""
     cleaned = re.sub(r"^\s*(?:the|a|an)\s+", "", query.strip(), flags=re.I)
     m = re.search(
         r"\b(?:book|part|vol(?:ume)?|number|#)\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
         cleaned,
         flags=re.I,
     )
-    if not m:
-        return cleaned, None
-    raw_num = m.group(1).lower()
-    num = int(raw_num) if raw_num.isdigit() else _WORD_NUMS.get(raw_num)
-    base = (cleaned[: m.start()] + " " + cleaned[m.end() :]).strip(" ,:-")
-    return (base or cleaned), num
+    if m:
+        raw_num = m.group(1).lower()
+        num = int(raw_num) if raw_num.isdigit() else _WORD_NUMS.get(raw_num)
+        base = (cleaned[: m.start()] + " " + cleaned[m.end() :]).strip(" ,:-")
+        return (base or cleaned), num
+    m_of = _PART_OF_RE.search(cleaned)
+    if m_of:
+        num = int(m_of.group(1))
+        base = (cleaned[: m_of.start()] + " " + cleaned[m_of.end() :]).strip(" ,:-")
+        return (base or cleaned), num
+    return cleaned, None
+
+
+def _build_search_terms(query: str) -> list[str]:
+    """Build progressively broader search queries for Audiobookshelf's search endpoint."""
+    raw = query.strip()
+    if not raw:
+        return []
+    base_query, _ = _parse_book_query(raw)
+    no_edition = _NOISE_EDITION_RE.sub(" ", base_query)
+    no_edition = re.sub(r"[,:;()\[\]]+", " ", no_edition)
+    no_edition = re.sub(r"\s+", " ", no_edition).strip()
+
+    candidates: list[str] = [raw]
+    for cand in (base_query, no_edition):
+        if cand and cand.lower() not in {c.lower() for c in candidates}:
+            candidates.append(cand)
+
+    words = [w for w in no_edition.split() if w]
+    for prefix_len in (4, 3, 2):
+        if len(words) > prefix_len:
+            prefix = " ".join(words[:prefix_len])
+            if prefix.lower() not in {c.lower() for c in candidates}:
+                candidates.append(prefix)
+    return candidates
+
+
+def _score_candidate(
+    item: dict[str, Any],
+    query: str,
+    book_num: int | None,
+) -> float:
+    """Score how well an Audiobookshelf libraryItem matches the voice query."""
+    media = item.get("media") or {}
+    meta = media.get("metadata") or {}
+    title = str(meta.get("title") or "")
+    subtitle = str(meta.get("subtitle") or "")
+    author = str(meta.get("authorName") or "")
+    if not author and isinstance(meta.get("authors"), list):
+        author = " ".join(str(a.get("name") or "") for a in meta["authors"] if isinstance(a, dict))
+    series_names = " ".join(
+        str(s.get("name") or "") for s in (meta.get("series") or []) if isinstance(s, dict)
+    )
+
+    haystack_text = f"{title} {subtitle} {author} {series_names}"
+    hay_tokens = set(_clean_tokens(haystack_text))
+    title_tokens = set(_clean_tokens(f"{title} {subtitle}"))
+    q_tokens = _clean_tokens(query)
+    if not q_tokens:
+        return 0.0
+
+    matched_hay = sum(1 for t in q_tokens if t in hay_tokens)
+    matched_title = sum(1 for t in q_tokens if t in title_tokens)
+    score = (matched_hay / len(q_tokens)) * 100.0 + (matched_title / len(q_tokens)) * 50.0
+
+    q_part_of = _PART_OF_RE.search(query)
+    if q_part_of:
+        part_phrase = f"{q_part_of.group(1)} of {q_part_of.group(2)}"
+        if part_phrase in f"{title} {subtitle}".lower():
+            score += 60.0
+
+    if book_num is not None:
+        seq = _series_seq_num(item)
+        if seq < 9999.0 and int(seq) == book_num:
+            score += 45.0
+        elif re.search(rf"\b{book_num}\b", f"{title} {subtitle}"):
+            score += 35.0
+
+    return score
 
 
 def _series_seq_num(book: dict[str, Any], series_id: str | None = None) -> float:
@@ -1568,30 +1678,38 @@ def _series_seq_num(book: dict[str, Any], series_id: str | None = None) -> float
     return 9999.0
 
 
-async def _voice_find_item(
-    hass: HomeAssistant, ctx: UserContext, query: str, hide_explicit: bool
-) -> dict[str, Any] | None:
-    """Search Audiobookshelf libraries for a book, podcast, or series + book number."""
-    base_query, book_num = _parse_book_query(query)
+async def _voice_search_items(
+    hass: HomeAssistant,
+    ctx: UserContext,
+    query: str,
+    hide_explicit: bool,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Search Audiobookshelf libraries with fallback terms and rank candidates by relevance."""
+    _, book_num = _parse_book_query(query)
+    search_terms = _build_search_terms(query)
+    if not search_terms:
+        return []
+
     try:
         libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
     except Exception:  # noqa: BLE001
-        return None
+        return []
 
     lib_ids = [lib["id"] for lib in (libs_resp or {}).get("libraries") or [] if lib.get("id")]
-    search_terms = [query.strip()]
-    if base_query.lower() != query.strip().lower():
-        search_terms.append(base_query)
+    candidates_by_id: dict[str, dict[str, Any]] = {}
+    series_match_ids: set[str] = set()
 
-    for lib_id in lib_ids:
-        for term in search_terms:
+    for term in search_terms:
+        term_had_hits = False
+        for lib_id in lib_ids:
             try:
                 data = await abs_request(
                     hass,
                     ctx,
                     "GET",
                     f"/api/libraries/{lib_id}/search",
-                    params={"q": term, "limit": 10},
+                    params={"q": term, "limit": 12},
                 )
             except Exception:  # noqa: BLE001
                 continue
@@ -1600,7 +1718,11 @@ async def _voice_find_item(
 
             if book_num is not None and data.get("series"):
                 for ser_entry in data.get("series") or []:
-                    ser = ser_entry.get("series") if isinstance(ser_entry, dict) and "series" in ser_entry else ser_entry
+                    ser = (
+                        ser_entry.get("series")
+                        if isinstance(ser_entry, dict) and "series" in ser_entry
+                        else ser_entry
+                    )
                     if not isinstance(ser, dict):
                         continue
                     ser_id = ser.get("id")
@@ -1624,8 +1746,10 @@ async def _voice_find_item(
                     )
                     if exact is None and 1 <= book_num <= len(books):
                         exact = books[book_num - 1]
-                    if exact is not None:
-                        return exact
+                    if exact is not None and exact.get("id"):
+                        candidates_by_id[exact["id"]] = exact
+                        series_match_ids.add(exact["id"])
+                        term_had_hits = True
 
             for key in ("book", "podcast"):
                 for entry in data.get(key) or []:
@@ -1634,17 +1758,134 @@ async def _voice_find_item(
                         continue
                     if hide_explicit and _is_explicit_item(it):
                         continue
-                    return it
+                    candidates_by_id[it["id"]] = it
+                    term_had_hits = True
 
-            if data.get("series"):
-                for ser_entry in data.get("series") or []:
-                    books = list((ser_entry.get("books") if isinstance(ser_entry, dict) else None) or [])
-                    if hide_explicit:
-                        books = [b for b in books if not _is_explicit_item(b)]
-                    if books:
-                        return books[0]
+            for au_entry in (data.get("authors") or [])[:2]:
+                au_id = au_entry.get("id") if isinstance(au_entry, dict) else None
+                if not au_id:
+                    continue
+                try:
+                    au_data = await abs_request(
+                        hass,
+                        ctx,
+                        "GET",
+                        f"/api/authors/{au_id}",
+                        params={"include": "items"},
+                    )
+                    for it in (au_data or {}).get("libraryItems") or []:
+                        if not isinstance(it, dict) or not it.get("id"):
+                            continue
+                        if hide_explicit and _is_explicit_item(it):
+                            continue
+                        candidates_by_id[it["id"]] = it
+                        term_had_hits = True
+                except Exception:  # noqa: BLE001
+                    pass
 
-    return None
+            for ser_entry in (data.get("series") or [])[:2]:
+                books = list(
+                    (ser_entry.get("books") if isinstance(ser_entry, dict) else None) or []
+                )
+                for b in books:
+                    if not isinstance(b, dict) or not b.get("id"):
+                        continue
+                    if hide_explicit and _is_explicit_item(b):
+                        continue
+                    candidates_by_id[b["id"]] = b
+                    term_had_hits = True
+
+        if term_had_hits and candidates_by_id:
+            break
+
+    ranked = sorted(
+        candidates_by_id.values(),
+        key=lambda it: (
+            1 if it.get("id") in series_match_ids else 0,
+            _score_candidate(it, query, book_num),
+        ),
+        reverse=True,
+    )
+    return ranked[:limit]
+
+
+async def _voice_find_item(
+    hass: HomeAssistant, ctx: UserContext, query: str, hide_explicit: bool
+) -> dict[str, Any] | None:
+    """Return the single best Audiobookshelf item matching a voice query."""
+    matches = await _voice_search_items(hass, ctx, query, hide_explicit, limit=5)
+    return matches[0] if matches else None
+
+
+async def async_handle_search(
+    hass: HomeAssistant, call: ServiceCall
+) -> dict[str, Any]:
+    """Handle audiobookshelf_ui.search service call (AI-friendly structured library search)."""
+    query = str(call.data.get("query") or "").strip()
+    limit = int(call.data.get("limit") or 6)
+    include_continue = bool(call.data.get("include_continue", False))
+    username = call.data.get("user")
+    ha_uid = call.context.user_id
+
+    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
+    if ctx is None:
+        ctx = resolve_voice_user_context(hass, username)
+    if ctx is None:
+        return {"results": [], "continue_listening": [], "error": "No mapped Audiobookshelf user found."}
+
+    hide_explicit, _ = get_explicit_policy(hass, ctx.ha_user_id)
+    secret = await async_get_or_create_secret(hass)
+    progress_map: dict[str, dict[str, Any]] = {}
+    continue_items: list[dict[str, Any]] = []
+
+    try:
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        progress_map = _extract_progress_map(me_data or {})
+        if include_continue or not query:
+            in_prog = await abs_request(hass, ctx, "GET", "/api/me/items-in-progress")
+            raw_cont = (in_prog or {}).get("libraryItems") or []
+            if hide_explicit:
+                raw_cont = [it for it in raw_cont if not _is_explicit_item(it)]
+            for it in raw_cont[:limit]:
+                n = _normalize_item(it, secret, ctx, progress_map)
+                continue_items.append(
+                    {
+                        "item_id": n["id"],
+                        "title": n["title"],
+                        "author": n["author"],
+                        "progress_pct": round(n["progress"] * 100),
+                        "duration_min": round(n["duration"] / 60),
+                    }
+                )
+    except Exception:  # noqa: BLE001
+        pass
+
+    results: list[dict[str, Any]] = []
+    if query:
+        raw_matches = await _voice_search_items(hass, ctx, query, hide_explicit, limit=limit)
+        for it in raw_matches:
+            n = _normalize_item(it, secret, ctx, progress_map)
+            meta = (it.get("media") or {}).get("metadata") or {}
+            results.append(
+                {
+                    "item_id": n["id"],
+                    "title": n["title"],
+                    "subtitle": str(meta.get("subtitle") or ""),
+                    "author": n["author"],
+                    "series": n.get("series_title") or "",
+                    "media_type": n["media_type"],
+                    "duration_min": round(n["duration"] / 60),
+                    "progress_pct": round(n["progress"] * 100),
+                    "is_finished": n["is_finished"],
+                }
+            )
+
+    return {
+        "query": query,
+        "count": len(results),
+        "results": results,
+        "continue_listening": continue_items,
+    }
 
 
 async def async_handle_search_and_play(
@@ -1652,6 +1893,8 @@ async def async_handle_search_and_play(
 ) -> dict[str, Any]:
     """Handle audiobookshelf_ui.search_and_play service call."""
     query = str(call.data.get("query") or "").strip()
+    item_id = (call.data.get("item_id") or "").strip() or None
+    episode_id = (call.data.get("episode_id") or "").strip() or None
     play = bool(call.data.get("play", True))
     username = call.data.get("user")
     ha_uid = call.context.user_id
@@ -1663,7 +1906,17 @@ async def async_handle_search_and_play(
         return {"found": False, "error": "No mapped Audiobookshelf user found."}
 
     hide_explicit, _ = get_explicit_policy(hass, ctx.ha_user_id)
-    raw_item = await _voice_find_item(hass, ctx, query, hide_explicit)
+    raw_item: dict[str, Any] | None = None
+    if item_id:
+        try:
+            raw_item = await abs_request(hass, ctx, "GET", f"/api/items/{item_id}")
+            if raw_item and hide_explicit and _is_explicit_item(raw_item):
+                raw_item = None
+        except Exception:  # noqa: BLE001
+            raw_item = None
+    elif query:
+        raw_item = await _voice_find_item(hass, ctx, query, hide_explicit)
+
     if not raw_item:
         cmd = {
             "action": "search",
@@ -1680,10 +1933,10 @@ async def async_handle_search_and_play(
     cmd = {
         "action": "play" if play else "search",
         "item_id": norm["id"],
-        "episode_id": norm.get("episode_id"),
+        "episode_id": episode_id or norm.get("episode_id"),
         "title": norm["title"],
         "author": norm["author"],
-        "query": query,
+        "query": query or norm["title"],
         "abs_user_id": ctx.abs_user_id,
         "ts": time.time(),
     }
@@ -1871,315 +2124,6 @@ async def ws_close_session(
         pass
 
     connection.send_result(msg["id"], {"ok": True})
-
-
-_WORD_NUMS = {
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-}
-
-
-def _parse_book_query(query: str) -> tuple[str, int | None]:
-    """Extract (base_query, book_number) from phrases like 'the wheel of time book 1'."""
-    cleaned = re.sub(r"^\s*(?:the|a|an)\s+", "", query.strip(), flags=re.I)
-    m = re.search(
-        r"\b(?:book|part|vol(?:ume)?|number|#)\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
-        cleaned,
-        flags=re.I,
-    )
-    if not m:
-        return cleaned, None
-    raw_num = m.group(1).lower()
-    num = int(raw_num) if raw_num.isdigit() else _WORD_NUMS.get(raw_num)
-    base = (cleaned[: m.start()] + " " + cleaned[m.end() :]).strip(" ,:-")
-    return (base or cleaned), num
-
-
-def _series_seq_num(book: dict[str, Any], series_id: str | None = None) -> float:
-    """Extract numeric sequence from a book's series metadata for sorting/matching."""
-    meta = (book.get("media") or {}).get("metadata") or {}
-    for s in meta.get("series") or []:
-        if not isinstance(s, dict):
-            continue
-        if series_id and s.get("id") and s.get("id") != series_id:
-            continue
-        seq = str(s.get("sequence") or "").strip()
-        m = re.search(r"(\d+(?:\.\d+)?)", seq)
-        if m:
-            return float(m.group(1))
-    return 9999.0
-
-
-async def _voice_find_item(
-    hass: HomeAssistant, ctx: UserContext, query: str, hide_explicit: bool
-) -> dict[str, Any] | None:
-    """Search Audiobookshelf libraries for a book, podcast, or series + book number."""
-    base_query, book_num = _parse_book_query(query)
-    try:
-        libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
-    except Exception:  # noqa: BLE001
-        return None
-
-    lib_ids = [lib["id"] for lib in (libs_resp or {}).get("libraries") or [] if lib.get("id")]
-    search_terms = [query.strip()]
-    if base_query.lower() != query.strip().lower():
-        search_terms.append(base_query)
-
-    for lib_id in lib_ids:
-        for term in search_terms:
-            try:
-                data = await abs_request(
-                    hass,
-                    ctx,
-                    "GET",
-                    f"/api/libraries/{lib_id}/search",
-                    params={"q": term, "limit": 10},
-                )
-            except Exception:  # noqa: BLE001
-                continue
-            if not isinstance(data, dict):
-                continue
-
-            if book_num is not None and data.get("series"):
-                for ser_entry in data.get("series") or []:
-                    ser = ser_entry.get("series") if isinstance(ser_entry, dict) and "series" in ser_entry else ser_entry
-                    if not isinstance(ser, dict):
-                        continue
-                    ser_id = ser.get("id")
-                    books = list(ser_entry.get("books") or ser.get("books") or [])
-                    if not books and ser_id:
-                        try:
-                            ser_full = await abs_request(
-                                hass, ctx, "GET", f"/api/libraries/{lib_id}/series/{ser_id}"
-                            )
-                            books = list((ser_full or {}).get("books") or [])
-                        except Exception:  # noqa: BLE001
-                            books = []
-                    if hide_explicit:
-                        books = [b for b in books if not _is_explicit_item(b)]
-                    if not books:
-                        continue
-                    books.sort(key=lambda b: _series_seq_num(b, ser_id))
-                    exact = next(
-                        (b for b in books if int(_series_seq_num(b, ser_id)) == book_num),
-                        None,
-                    )
-                    if exact is None and 1 <= book_num <= len(books):
-                        exact = books[book_num - 1]
-                    if exact is not None:
-                        return exact
-
-            for key in ("book", "podcast"):
-                for entry in data.get(key) or []:
-                    it = entry.get("libraryItem") if isinstance(entry, dict) else None
-                    if not isinstance(it, dict) or not it.get("id"):
-                        continue
-                    if hide_explicit and _is_explicit_item(it):
-                        continue
-                    return it
-
-            if data.get("series"):
-                for ser_entry in data.get("series") or []:
-                    books = list((ser_entry.get("books") if isinstance(ser_entry, dict) else None) or [])
-                    if hide_explicit:
-                        books = [b for b in books if not _is_explicit_item(b)]
-                    if books:
-                        return books[0]
-
-    return None
-
-
-async def async_handle_search_and_play(
-    hass: HomeAssistant, call: ServiceCall
-) -> dict[str, Any]:
-    """Handle audiobookshelf_ui.search_and_play service call."""
-    query = str(call.data.get("query") or "").strip()
-    play = bool(call.data.get("play", True))
-    username = call.data.get("user")
-    ha_uid = call.context.user_id
-
-    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
-    if ctx is None:
-        ctx = resolve_voice_user_context(hass, username)
-    if ctx is None:
-        return {"found": False, "error": "No mapped Audiobookshelf user found."}
-
-    hide_explicit, _ = get_explicit_policy(hass, ctx.ha_user_id)
-    raw_item = await _voice_find_item(hass, ctx, query, hide_explicit)
-    if not raw_item:
-        cmd = {
-            "action": "search",
-            "query": query,
-            "item_id": None,
-            "ts": time.time(),
-        }
-        hass.data[_PENDING_CMD_KEY] = cmd
-        hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-        return {"found": False, "query": query}
-
-    secret = await async_get_or_create_secret(hass)
-    norm = _normalize_item(raw_item, secret, ctx)
-    cmd = {
-        "action": "play" if play else "search",
-        "item_id": norm["id"],
-        "episode_id": norm.get("episode_id"),
-        "title": norm["title"],
-        "author": norm["author"],
-        "query": query,
-        "abs_user_id": ctx.abs_user_id,
-        "ts": time.time(),
-    }
-    hass.data[_PENDING_CMD_KEY] = cmd
-    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-    return {
-        "found": True,
-        "item_id": norm["id"],
-        "title": norm["title"],
-        "author": norm["author"],
-        "action": cmd["action"],
-    }
-
-
-async def async_handle_open_page(
-    hass: HomeAssistant, call: ServiceCall
-) -> dict[str, Any]:
-    """Handle audiobookshelf_ui.open_page service call (author, series, book, or tab)."""
-    query = str(call.data.get("query") or "").strip()
-    kind = str(call.data.get("kind") or "auto").strip().lower()
-    username = call.data.get("user")
-    ha_uid = call.context.user_id
-
-    if kind in ("home", "library", "player"):
-        cmd = {"action": "tab", "tab": kind, "ts": time.time()}
-        hass.data[_PENDING_CMD_KEY] = cmd
-        hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-        return {"opened": True, "kind": kind}
-
-    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
-    if ctx is None:
-        ctx = resolve_voice_user_context(hass, username)
-    if ctx is None:
-        return {"opened": False, "error": "No mapped Audiobookshelf user found."}
-
-    if not query:
-        return {"opened": False, "error": "Query is required for author/series/book."}
-
-    hide_explicit, _ = get_explicit_policy(hass, ctx.ha_user_id)
-    try:
-        libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
-    except Exception as err:  # noqa: BLE001
-        return {"opened": False, "error": str(err)}
-
-    lib_ids = [lib["id"] for lib in (libs_resp or {}).get("libraries") or [] if lib.get("id")]
-    for lib_id in lib_ids:
-        try:
-            data = await abs_request(
-                hass,
-                ctx,
-                "GET",
-                f"/api/libraries/{lib_id}/search",
-                params={"q": query, "limit": 5},
-            )
-        except Exception:  # noqa: BLE001
-            continue
-        if not isinstance(data, dict):
-            continue
-
-        if kind in ("auto", "author") and data.get("authors"):
-            au = next((a for a in data["authors"] if isinstance(a, dict) and a.get("id")), None)
-            if au:
-                cmd = {
-                    "action": "open_author",
-                    "author_id": str(au["id"]),
-                    "author_name": str(au.get("name") or query),
-                    "library_id": lib_id,
-                    "ts": time.time(),
-                }
-                hass.data[_PENDING_CMD_KEY] = cmd
-                hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-                return {"opened": True, "kind": "author", "name": cmd["author_name"]}
-
-        if kind in ("auto", "series") and data.get("series"):
-            ser_entry = data["series"][0]
-            ser = ser_entry.get("series") if isinstance(ser_entry, dict) and "series" in ser_entry else ser_entry
-            if isinstance(ser, dict) and ser.get("id"):
-                cmd = {
-                    "action": "open_series",
-                    "series_id": str(ser["id"]),
-                    "series_name": str(ser.get("name") or query),
-                    "library_id": lib_id,
-                    "ts": time.time(),
-                }
-                hass.data[_PENDING_CMD_KEY] = cmd
-                hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-                return {"opened": True, "kind": "series", "name": cmd["series_name"]}
-
-        if kind in ("auto", "book"):
-            for key in ("book", "podcast"):
-                for entry in data.get(key) or []:
-                    it = entry.get("libraryItem") if isinstance(entry, dict) else None
-                    if not isinstance(it, dict) or not it.get("id"):
-                        continue
-                    if hide_explicit and _is_explicit_item(it):
-                        continue
-                    cmd = {
-                        "action": "search",
-                        "item_id": str(it["id"]),
-                        "query": query,
-                        "ts": time.time(),
-                    }
-                    hass.data[_PENDING_CMD_KEY] = cmd
-                    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-                    return {"opened": True, "kind": "book", "item_id": cmd["item_id"]}
-
-    cmd = {"action": "search", "query": query, "item_id": None, "ts": time.time()}
-    hass.data[_PENDING_CMD_KEY] = cmd
-    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-    return {"opened": False, "query": query}
-
-
-async def async_handle_player_control(
-    hass: HomeAssistant, call: ServiceCall
-) -> dict[str, Any]:
-    """Handle audiobookshelf_ui.player_control voice/automation commands."""
-    command = str(call.data["command"])
-    value = call.data.get("value")
-    cmd = {
-        "action": "player_control",
-        "command": command,
-        "value": value,
-        "ts": time.time(),
-    }
-    hass.data[_PENDING_CMD_KEY] = cmd
-    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
-    return {"ok": True, "command": command, "value": value}
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): f"{DOMAIN}/consume_command",
-    }
-)
-@websocket_api.async_response
-async def ws_consume_command(
-    hass: HomeAssistant,
-    connection: websocket_api.ActiveConnection,
-    msg: dict[str, Any],
-) -> None:
-    """Consume any pending voice command issued in the last 30 seconds."""
-    cmd = hass.data.pop(_PENDING_CMD_KEY, None)
-    if not cmd or (time.time() - float(cmd.get("ts") or 0)) > 30:
-        connection.send_result(msg["id"], {"command": None})
-        return
-    connection.send_result(msg["id"], {"command": cmd})
 
 
 class AudiobookshelfCoverProxyView(HomeAssistantView):

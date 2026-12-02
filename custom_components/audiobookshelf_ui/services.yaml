@@ -1,12 +1,58 @@
+search:
+  name: Search Audiobookshelf library
+  description: Search Audiobookshelf for books, podcasts, or continue-listening items and return structured matches (without starting playback).
+  fields:
+    query:
+      name: Search query
+      description: Book title, author, or series (leave empty with include_continue=true to list in-progress items).
+      required: false
+      example: "wolf's hour"
+      selector:
+        text:
+    limit:
+      name: Max results
+      description: Maximum number of matching items to return.
+      required: false
+      default: 6
+      selector:
+        number:
+          min: 1
+          max: 20
+    include_continue:
+      name: Include Continue Listening
+      description: Also return items currently in Continue Listening.
+      required: false
+      default: false
+      selector:
+        boolean:
+    user:
+      name: Audiobookshelf user
+      description: Optional Audiobookshelf username.
+      required: false
+      selector:
+        text:
+
 search_and_play:
   name: Search and play audiobook
-  description: Search Audiobookshelf for a book or series (including "Series book 1") and open/play it on the Audiobookshelf UI card.
+  description: Search Audiobookshelf for a book or series (including "Series book 1" or "Title 3 of 3") or play a known item_id on the Audiobookshelf UI card.
   fields:
     query:
       name: Search query
       description: Book title, author, or series (e.g., "the wheel of time book 1").
-      required: true
+      required: false
       example: "the wheel of time book 1"
+      selector:
+        text:
+    item_id:
+      name: Item ID
+      description: Optional exact Audiobookshelf item_id (from audiobookshelf_ui.search) to play immediately.
+      required: false
+      selector:
+        text:
+    episode_id:
+      name: Episode ID
+      description: Optional podcast episode_id to play.
+      required: false
       selector:
         text:
     play:
