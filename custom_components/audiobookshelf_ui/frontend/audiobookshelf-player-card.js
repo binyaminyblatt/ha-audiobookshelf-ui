@@ -29,11 +29,17 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._renderedTab = null;
     this._searchQuery = "";
     this._selectedAuthorId = null;
+    this._libView = "items"; // "items" | "series" | "collections"
+    this._libSort = "addedAt"; // "addedAt" | "title" | "author" | "duration"
+    this._libFilter = "all"; // "all" | "in_progress" | "unread" | "finished"
+    this._epFilterUnplayed = false;
+    this._epSortNewest = true;
     this._searchTimer = null;
     this._podcastDetail = null;
     this._detailItem = null;
     this._authorPage = null;
     this._seriesPage = null;
+    this._collectionPage = null;
     this._tabStack = [];
     this._prevTab = "home";
     this._contextMenu = null; // { item, source }
@@ -617,6 +623,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         unlock_token: this._unlockToken,
         library_id: this._selectedLibraryId,
         search: this._searchQuery,
+        view: this._libView,
+        sort: this._libSort,
+        desc: this._libSort === "addedAt" || this._libSort === "duration",
+        progress_filter: this._libFilter,
         limit: 24,
         page,
       };
@@ -627,8 +637,12 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       try {
         res = await this._hass.callWS(libPayload);
       } catch (libErr) {
-        if (libErr?.code === "invalid_format" && libPayload.author_id) {
+        if (libErr?.code === "invalid_format") {
           delete libPayload.author_id;
+          delete libPayload.view;
+          delete libPayload.sort;
+          delete libPayload.desc;
+          delete libPayload.progress_filter;
           res = await this._hass.callWS(libPayload);
         } else {
           throw libErr;
@@ -663,6 +677,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       detailItem: this._detailItem,
       authorPage: this._authorPage,
       seriesPage: this._seriesPage,
+      collectionPage: this._collectionPage,
     });
   }
 
@@ -673,6 +688,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._detailItem = prev.detailItem;
       this._authorPage = prev.authorPage;
       this._seriesPage = prev.seriesPage;
+      this._collectionPage = prev.collectionPage;
     } else {
       this._tab = this._prevTab || "home";
     }
@@ -793,6 +809,28 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._render();
     } catch (err) {
       this._error = err?.message || "Failed to load series.";
+      this._render();
+    }
+  }
+
+  async _openCollection(collectionId, collectionName = "") {
+    if (!this._hass || !collectionId) return;
+    try {
+      const pageData = await this._hass.callWS({
+        type: "audiobookshelf_ui/collection",
+        abs_user_id: this._selectedAbsUserId,
+        unlock_token: this._unlockToken,
+        collection_id: collectionId,
+      });
+      this._pushNav();
+      this._collectionPage = pageData;
+      this._tab = "collection";
+      this._render();
+    } catch (err) {
+      this._error =
+        err?.code === "unknown_command"
+          ? `Restart Home Assistant once to open collection "${collectionName || "Collection"}".`
+          : err?.message || "Failed to load collection.";
       this._render();
     }
   }
@@ -1269,6 +1307,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     const showMarkUnplayed = Boolean(item.is_finished || item.progress > 0);
     const showRemoveContinue =
       source === "cont" || (item.progress > 0 && !item.is_finished);
+    const showViewSeries = Boolean(item.series_id || item.series_name || item.series_title);
 
     return `
       <div class="modal-backdrop" id="ctx-backdrop">
@@ -1289,6 +1328,15 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           <div class="ctx-actions">
             <button class="ctx-btn primary" id="ctx-play">${showPlayLabel}</button>
             <button class="ctx-btn" id="ctx-details">ℹ View Details</button>
+            ${
+              showViewSeries
+                ? `<button class="ctx-btn" id="ctx-view-series">📚 View Series${
+                    item.series_name || item.series_title
+                      ? ` (${this._escape(item.series_name || item.series_title)})`
+                      : ""
+                  }</button>`
+                : ""
+            }
             ${
               showMarkPlayed
                 ? `<button class="ctx-btn" id="ctx-mark-played">✓ Mark as Played</button>`
@@ -2093,22 +2141,68 @@ class AudiobookshelfPlayerCard extends HTMLElement {
             `<button class="lib-pill ${l.id === this._selectedLibraryId ? "active" : ""}" data-lib="${this._escape(l.id)}">${this._escape(l.name)}</button>`
         )
         .join("");
+      const viewPills = libs.length
+        ? `<div class="lib-pills">
+            <button class="lib-pill ${this._libView === "items" ? "active" : ""}" data-lib-view="items">Books</button>
+            <button class="lib-pill ${this._libView === "series" ? "active" : ""}" data-lib-view="series">Series</button>
+            <button class="lib-pill ${this._libView === "collections" ? "active" : ""}" data-lib-view="collections">Collections</button>
+          </div>`
+        : "";
+      const filterRow =
+        libs.length && this._libView === "items" && !this._searchQuery
+          ? `<div class="lib-bar" style="margin-top:-4px;">
+              <div class="lib-pills">
+                ${[
+                  ["all", "All"],
+                  ["in_progress", "In Progress"],
+                  ["unread", "Unread"],
+                  ["finished", "Finished"],
+                ]
+                  .map(
+                    ([val, label]) =>
+                      `<button class="lib-pill ${this._libFilter === val ? "active" : ""}" data-lib-filter="${val}">${label}</button>`
+                  )
+                  .join("")}
+              </div>
+              <select id="lib-sort" class="profile-select" style="padding:7px 10px;font-size:13px;">
+                <option value="addedAt" ${this._libSort === "addedAt" ? "selected" : ""}>Sort: Recently Added</option>
+                <option value="title" ${this._libSort === "title" ? "selected" : ""}>Sort: Title (A–Z)</option>
+                <option value="author" ${this._libSort === "author" ? "selected" : ""}>Sort: Author</option>
+                <option value="duration" ${this._libSort === "duration" ? "selected" : ""}>Sort: Duration</option>
+              </select>
+            </div>`
+          : "";
       const cards = !libs.length
         ? `<p style="color:#94a3b8;">No visible libraries.</p>`
         : this._libraryItems.length
-        ? `<div class="grid">${this._libraryItems.map((it, idx) => this._renderItemCard(it, "lib", idx, false)).join("")}</div>`
+        ? `<div class="grid">${this._libraryItems
+            .map((it, idx) =>
+              it.kind === "series" || it.kind === "collection"
+                ? this._renderGroupCard(it)
+                : this._renderItemCard(it, "lib", idx, false)
+            )
+            .join("")}</div>`
         : `<p style="color:#94a3b8;">No items found.</p>`;
       const hasMore = !this._searchQuery && this._libraryItems.length < this._libraryTotal;
       bodyHtml = `
         <div class="lib-bar">
           <div class="lib-pills">${pills}</div>
-          ${libs.length ? `<input id="search-input" class="search-input" type="search" placeholder="Search title or author…" value="${this._escape(this._searchQuery)}" />` : ""}
+          ${
+            libs.length
+              ? `<div style="display:flex;align-items:center;gap:6px;flex:1 1 200px;">
+                  <input id="search-input" class="search-input" type="search" placeholder="Search title, author, or series…" value="${this._escape(this._searchQuery)}" />
+                  ${this._searchQuery ? `<button class="tab-btn" id="search-clear" title="Clear search" style="padding:8px 10px;">✕</button>` : ""}
+                </div>`
+              : ""
+          }
         </div>
+        ${libs.length ? `<div class="lib-bar" style="margin-top:-4px;">${viewPills}</div>` : ""}
+        ${filterRow}
         ${cards}
         ${
           hasMore
             ? `<div id="lib-sentinel" style="height:28px;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:13px;margin-top:10px;">${
-                this._libraryLoadingMore ? "Loading more books…" : ""
+                this._libraryLoadingMore ? "Loading more…" : ""
               }</div>`
             : ""
         }
@@ -2193,18 +2287,45 @@ class AudiobookshelfPlayerCard extends HTMLElement {
               }
             </div>`;
 
+      let displayEps = [...eps];
+      if (!this._epSortNewest) {
+        displayEps.reverse();
+      }
+      if (this._epFilterUnplayed) {
+        displayEps = displayEps.filter((ep) => !ep.is_finished);
+      }
       const epListHtml = eps.length
-        ? `<h3 class="section-title">Episodes (${eps.length})</h3>
+        ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:18px 0 10px;">
+             <h3 class="section-title" style="margin:0;">Episodes (${displayEps.length}${this._epFilterUnplayed ? ` / ${eps.length}` : ""})</h3>
+             <div style="display:flex;gap:8px;">
+               <button class="tab-btn ${this._epFilterUnplayed ? "active" : ""}" id="ep-filter-unplayed" style="padding:5px 10px;font-size:12px;">Unplayed Only</button>
+               <button class="tab-btn" id="ep-sort-toggle" style="padding:5px 10px;font-size:12px;">${this._epSortNewest ? "Newest First" : "Oldest First"}</button>
+             </div>
+           </div>
            <div class="ep-list">
-             ${eps
-               .map(
-                 (ep) => `
-                 <div class="ep-row" data-ep="${this._escape(ep.id)}">
-                   <span>${this._escape(ep.title)}</span>
-                   <span style="color:#94a3b8;font-size:12px;">${this._fmtTime(ep.duration)}</span>
-                 </div>`
-               )
-               .join("")}
+             ${
+               displayEps.length
+                 ? displayEps
+                     .map((ep) => {
+                       const epPct = Math.round((ep.progress || 0) * 100);
+                       const epStatus = ep.is_finished
+                         ? "✓"
+                         : epPct > 0
+                         ? `${epPct}%`
+                         : "";
+                       return `
+                       <div class="ep-row" data-ep="${this._escape(ep.id)}">
+                         <span style="flex:1;min-width:0;padding-right:10px;">${this._escape(ep.title)}</span>
+                         <span style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                           ${epStatus ? `<span style="color:#7dd3fc;font-size:12px;font-weight:600;">${epStatus}</span>` : ""}
+                           <span style="color:#94a3b8;font-size:12px;">${this._fmtTime(ep.duration)}</span>
+                           <button class="tab-btn" data-ep-toggle="${this._escape(ep.id)}" data-ep-finished="${ep.is_finished ? "1" : "0"}" data-ep-dur="${ep.duration || 0}" title="${ep.is_finished ? "Mark Unplayed" : "Mark Played"}" style="padding:3px 8px;font-size:11px;">${ep.is_finished ? "↺" : "✓"}</button>
+                         </span>
+                       </div>`;
+                     })
+                     .join("")
+                 : `<p style="color:#94a3b8;">No unplayed episodes.</p>`
+             }
            </div>`
         : "";
 
@@ -2301,6 +2422,27 @@ class AudiobookshelfPlayerCard extends HTMLElement {
             <div class="detail-info">
               <h2 class="detail-title">${this._escape(ser.name || "Series")}</h2>
               <div class="detail-sub">${items.length} ${items.length === 1 ? "book" : "books"} in series</div>
+            </div>
+          </div>
+          ${desc ? `<div class="detail-synopsis">${this._escape(desc)}</div>` : ""}
+          ${cards}
+        </div>
+      `;
+    } else if (this._tab === "collection" && this._collectionPage) {
+      const col = this._collectionPage.collection || {};
+      const items = this._collectionPage.items || [];
+      const desc = this._stripHtml(col.description || "").trim();
+      const cards = items.length
+        ? `<div class="grid">${items.map((it, idx) => this._renderItemCard(it, "collection", idx, false)).join("")}</div>`
+        : `<p style="color:#94a3b8;">No books found in this collection.</p>`;
+      bodyHtml = `
+        <div class="detail-wrap">
+          <button class="tab-btn" id="subpage-back" style="margin-bottom:14px;">← Back</button>
+          <div class="subpage-hero">
+            <div class="subpage-avatar">🗂️</div>
+            <div class="detail-info">
+              <h2 class="detail-title">${this._escape(col.name || "Collection")}</h2>
+              <div class="detail-sub">${items.length} ${items.length === 1 ? "book" : "books"} in collection</div>
             </div>
           </div>
           ${desc ? `<div class="detail-synopsis">${this._escape(desc)}</div>` : ""}
@@ -2433,6 +2575,25 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
   }
 
+  _renderGroupCard(group) {
+    const icon = group.kind === "collection" ? "🗂️" : "📚";
+    return `
+      <div class="book-card group-card" data-group-kind="${this._escape(group.kind)}" data-group-id="${this._escape(group.id)}" data-group-name="${this._escape(group.name)}" data-library-id="${this._escape(group.library_id || "")}">
+        <div class="cover-wrap" style="display:flex;align-items:center;justify-content:center;background:#162033;">
+          ${
+            group.cover_url
+              ? `<img src="${this._escape(group.cover_url)}" loading="lazy" alt="" />`
+              : `<span style="font-size:34px;opacity:0.65;">${icon}</span>`
+          }
+        </div>
+        <div class="book-meta">
+          <div class="book-title">${this._escape(group.name)}</div>
+          <div class="book-author">${group.num_books} ${group.num_books === 1 ? "book" : "books"}</div>
+        </div>
+      </div>
+    `;
+  }
+
   _renderAuthorCard(author, idx) {
     return `
       <div class="book-card author-card" data-author-id="${this._escape(author.id || "")}" data-author-name="${this._escape(author.name)}" data-library-id="${this._escape(author.library_id || "")}">
@@ -2528,6 +2689,33 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       });
     });
 
+    root.querySelectorAll("[data-lib-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._libView = btn.getAttribute("data-lib-view") || "items";
+        this._searchQuery = "";
+        this._selectedAuthorId = null;
+        this._loadLibraryItems(0);
+      });
+    });
+
+    root.querySelectorAll("[data-lib-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._libFilter = btn.getAttribute("data-lib-filter") || "all";
+        this._loadLibraryItems(0);
+      });
+    });
+
+    root.querySelector("#lib-sort")?.addEventListener("change", (e) => {
+      this._libSort = e.target.value || "addedAt";
+      this._loadLibraryItems(0);
+    });
+
+    root.querySelector("#search-clear")?.addEventListener("click", () => {
+      this._searchQuery = "";
+      this._selectedAuthorId = null;
+      this._loadLibraryItems(0);
+    });
+
     const searchInput = root.querySelector("#search-input");
     if (searchInput) {
       searchInput.addEventListener("input", (e) => {
@@ -2569,6 +2757,17 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       });
     });
 
+    root.querySelectorAll(".group-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const kind = card.getAttribute("data-group-kind");
+        const id = card.getAttribute("data-group-id") || "";
+        const name = card.getAttribute("data-group-name") || "";
+        const libId = card.getAttribute("data-library-id") || "";
+        if (kind === "collection") this._openCollection(id, name);
+        else this._openSeries(id, name, libId);
+      });
+    });
+
     const resolveCardItem = (card) => {
       const src = card.getAttribute("data-source") || "";
       const idx = Number(card.getAttribute("data-idx"));
@@ -2576,6 +2775,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       if (src === "cont") item = this._continueItems[idx];
       else if (src === "author") item = this._authorPage?.items?.[idx] || null;
       else if (src === "series") item = this._seriesPage?.items?.[idx] || null;
+      else if (src === "collection") item = this._collectionPage?.items?.[idx] || null;
       else if (src.startsWith("shelf:")) {
         const sIdx = Number(src.split(":")[1]);
         item = this._homeShelves?.[sIdx]?.entities?.[idx] || null;
@@ -2585,7 +2785,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       return { item, src };
     };
 
-    root.querySelectorAll(".book-card:not(.author-card)").forEach((card) => {
+    root.querySelectorAll(".book-card:not(.author-card):not(.group-card)").forEach((card) => {
       let pressTimer = null;
       let startX = 0;
       let startY = 0;
@@ -2662,6 +2862,17 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._contextMenu = null;
       if (item) this._openItemOrPlay(item);
     });
+    root.querySelector("#ctx-view-series")?.addEventListener("click", () => {
+      const item = this._contextMenu?.item;
+      this._contextMenu = null;
+      if (item) {
+        this._openSeries(
+          item.series_id || "",
+          item.series_name || item.series_title || "",
+          item.library_id || ""
+        );
+      }
+    });
     root.querySelector("#ctx-mark-played")?.addEventListener("click", () => {
       const item = this._contextMenu?.item;
       this._contextMenu = null;
@@ -2722,11 +2933,49 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       });
     });
 
+    root.querySelector("#ep-filter-unplayed")?.addEventListener("click", () => {
+      this._epFilterUnplayed = !this._epFilterUnplayed;
+      this._render();
+    });
+
+    root.querySelector("#ep-sort-toggle")?.addEventListener("click", () => {
+      this._epSortNewest = !this._epSortNewest;
+      this._render();
+    });
+
     root.querySelectorAll("[data-ep]").forEach((row) => {
-      row.addEventListener("click", () => {
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("[data-ep-toggle]")) return;
         const epId = row.getAttribute("data-ep");
         if (this._detailItem && epId) {
           this._startPlayback(this._detailItem.id, epId);
+        }
+      });
+    });
+
+    root.querySelectorAll("[data-ep-toggle]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const epId = btn.getAttribute("data-ep-toggle");
+        const isFinished = btn.getAttribute("data-ep-finished") === "1";
+        const dur = Number(btn.getAttribute("data-ep-dur") || 0);
+        if (this._detailItem && epId) {
+          const epObj = (this._detailItem.episodes || []).find((x) => x.id === epId);
+          this._setItemFinished(
+            {
+              id: this._detailItem.id,
+              episode_id: epId,
+              duration: dur,
+              is_finished: isFinished,
+            },
+            !isFinished
+          ).then(() => {
+            if (epObj) {
+              epObj.is_finished = !isFinished;
+              epObj.progress = !isFinished ? 1 : 0;
+              this._render();
+            }
+          });
         }
       });
     });

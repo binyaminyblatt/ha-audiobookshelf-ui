@@ -43,7 +43,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.8"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.9"
 _SVC_KEY = f"{DOMAIN}_svc_registered"
 _PENDING_CMD_KEY = f"{DOMAIN}_pending_cmd"
 
@@ -100,6 +100,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         websocket_api.async_register_command(hass, ws_item)
         websocket_api.async_register_command(hass, ws_author)
         websocket_api.async_register_command(hass, ws_series)
+        websocket_api.async_register_command(hass, ws_collection)
         websocket_api.async_register_command(hass, ws_create_bookmark)
         websocket_api.async_register_command(hass, ws_delete_bookmark)
         websocket_api.async_register_command(hass, ws_play)
@@ -282,12 +283,22 @@ def _normalize_item(
             "is_finished": bool(ump.get("isFinished", False)),
         }
 
+    series_id = None
+    series_title = None
+    if isinstance(meta.get("series"), list) and meta["series"]:
+        first_ser = meta["series"][0]
+        if isinstance(first_ser, dict):
+            series_id = first_ser.get("id")
+            series_title = first_ser.get("name")
+
     return {
         "id": item_id,
         "library_id": raw.get("libraryId"),
         "media_type": raw.get("mediaType") or "book",
         "title": title,
         "author": author,
+        "series_id": series_id,
+        "series_title": series_title,
         "explicit": bool(meta.get("explicit")),
         "episode_id": episode_id,
         "episode_title": episode_title,
@@ -530,6 +541,7 @@ async def ws_home(
                         books[0],
                     )
                     norm = _normalize_item(target_book, secret, ctx, progress_map)
+                    norm["series_id"] = ser.get("id") or norm.get("series_id")
                     norm["series_name"] = ser.get("name") or norm["title"]
                     norm["series_count"] = len(books)
                     norm_entities.append(norm)
@@ -627,6 +639,12 @@ async def ws_continue_listening(
         vol.Required("library_id"): str,
         vol.Optional("search", default=""): str,
         vol.Optional("author_id"): vol.Any(str, None),
+        vol.Optional("view", default="items"): vol.In(["items", "series", "collections"]),
+        vol.Optional("sort", default="addedAt"): vol.In(["addedAt", "title", "author", "duration"]),
+        vol.Optional("desc", default=True): bool,
+        vol.Optional("progress_filter", default="all"): vol.In(
+            ["all", "in_progress", "unread", "finished"]
+        ),
         vol.Optional("limit", default=30): int,
         vol.Optional("page", default=0): int,
     }
@@ -637,7 +655,7 @@ async def ws_library_items(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Browse or search items in a specific Audiobookshelf library."""
+    """Browse or search items, series, or collections in a specific Audiobookshelf library."""
     ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
     if ctx is None:
         return
@@ -649,11 +667,98 @@ async def ws_library_items(
     library_id = msg["library_id"]
     search = (msg.get("search") or "").strip()
     author_id = (msg.get("author_id") or "").strip() or None
+    view = msg.get("view") or "items"
+    sort_key = msg.get("sort") or "addedAt"
+    desc_flag = 1 if msg.get("desc", True) else 0
+    progress_filter = msg.get("progress_filter") or "all"
     limit = max(1, min(100, msg["limit"]))
     page = max(0, msg["page"])
 
+    sort_map = {
+        "addedAt": "addedAt",
+        "title": "media.metadata.title",
+        "author": "media.metadata.authorName",
+        "duration": "media.duration",
+    }
+    if sort_key in ("title", "author"):
+        desc_flag = 0 if msg.get("desc") is None else desc_flag
+
     try:
         me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        if view == "series" and not search and not author_id:
+            data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{library_id}/series",
+                params={"limit": limit, "page": page},
+            )
+            groups = []
+            for ser in (data or {}).get("results") or []:
+                if not isinstance(ser, dict) or not ser.get("id"):
+                    continue
+                books = ser.get("books") or []
+                if hide_explicit:
+                    books = [b for b in books if not _is_explicit_item(b)]
+                if not books:
+                    continue
+                first_id = books[0].get("id")
+                groups.append(
+                    {
+                        "id": str(ser["id"]),
+                        "library_id": library_id,
+                        "kind": "series",
+                        "name": str(ser.get("name") or "Series"),
+                        "num_books": len(books),
+                        "cover_url": sign_cover_url(
+                            secret, first_id, ctx.ha_user_id, ctx.abs_user_id
+                        )
+                        if first_id
+                        else None,
+                    }
+                )
+            total = int((data or {}).get("total") or len(groups))
+            connection.send_result(
+                msg["id"], {"items": groups, "total": total, "page": page, "view": "series"}
+            )
+            return
+
+        if view == "collections" and not search and not author_id:
+            data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{library_id}/collections",
+                params={"limit": limit, "page": page},
+            )
+            groups = []
+            for col in (data or {}).get("results") or []:
+                if not isinstance(col, dict) or not col.get("id"):
+                    continue
+                books = col.get("books") or []
+                if hide_explicit:
+                    books = [b for b in books if not _is_explicit_item(b)]
+                first_id = books[0].get("id") if books else None
+                groups.append(
+                    {
+                        "id": str(col["id"]),
+                        "library_id": library_id,
+                        "kind": "collection",
+                        "name": str(col.get("name") or "Collection"),
+                        "num_books": len(books),
+                        "cover_url": sign_cover_url(
+                            secret, first_id, ctx.ha_user_id, ctx.abs_user_id
+                        )
+                        if first_id
+                        else None,
+                    }
+                )
+            total = int((data or {}).get("total") or len(groups))
+            connection.send_result(
+                msg["id"], {"items": groups, "total": total, "page": page, "view": "collections"}
+            )
+            return
+
         if author_id:
             au_data = await abs_request(
                 hass,
@@ -717,7 +822,12 @@ async def ws_library_items(
                 ctx,
                 "GET",
                 f"/api/libraries/{library_id}/items",
-                params={"limit": limit, "page": page, "sort": "addedAt", "desc": 1},
+                params={
+                    "limit": limit,
+                    "page": page,
+                    "sort": sort_map.get(sort_key, "addedAt"),
+                    "desc": desc_flag,
+                },
             )
             raw_items = (data or {}).get("results") or []
             total = int((data or {}).get("total") or len(raw_items))
@@ -732,7 +842,13 @@ async def ws_library_items(
 
     progress_map = _extract_progress_map(me_data or {})
     items = [_normalize_item(it, secret, ctx, progress_map) for it in raw_items]
-    connection.send_result(msg["id"], {"items": items, "total": total, "page": page})
+    if progress_filter == "in_progress":
+        items = [it for it in items if not it["is_finished"] and it["progress"] > 0]
+    elif progress_filter == "unread":
+        items = [it for it in items if not it["is_finished"] and it["progress"] == 0]
+    elif progress_filter == "finished":
+        items = [it for it in items if it["is_finished"]]
+    connection.send_result(msg["id"], {"items": items, "total": total, "page": page, "view": "items"})
 
 
 @websocket_api.websocket_command(
@@ -827,18 +943,11 @@ async def ws_item(
         }
         for ch in (media.get("chapters") or [])
     ]
-    item["episodes"] = [
-        {
-            "id": ep.get("id"),
-            "title": ep.get("title"),
-            "duration": float(ep.get("duration") or 0),
-            "published_at": ep.get("publishedAt"),
-        }
-        for ep in (media.get("episodes") or [])
-    ]
     bookmarks = []
+    ep_progress: dict[str, dict[str, Any]] = {}
     try:
         me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        ep_progress = _extract_progress_map(me_data or {})
         for bm in (me_data or {}).get("bookmarks") or []:
             if isinstance(bm, dict) and bm.get("libraryItemId") == msg["item_id"]:
                 bookmarks.append(
@@ -851,6 +960,17 @@ async def ws_item(
         bookmarks.sort(key=lambda b: b["time"])
     except Exception:  # noqa: BLE001
         pass
+    item["episodes"] = [
+        {
+            "id": ep.get("id"),
+            "title": ep.get("title"),
+            "duration": float(ep.get("duration") or 0),
+            "published_at": ep.get("publishedAt"),
+            "progress": float((ep_progress.get(f"{msg['item_id']}:{ep.get('id')}") or {}).get("progress") or 0),
+            "is_finished": bool((ep_progress.get(f"{msg['item_id']}:{ep.get('id')}") or {}).get("is_finished", False)),
+        }
+        for ep in (media.get("episodes") or [])
+    ]
     item["bookmarks"] = bookmarks
     connection.send_result(msg["id"], {"item": item})
 
@@ -1094,6 +1214,64 @@ async def ws_series(
         "num_books": len(items),
     }
     connection.send_result(msg["id"], {"series": series_info, "items": items})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/collection",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
+        vol.Required("collection_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_collection(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Get collection details and all books in that collection."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
+    secret = await async_get_or_create_secret(hass)
+    collection_id = msg["collection_id"]
+    try:
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        col_data = await abs_request(
+            hass,
+            ctx,
+            "GET",
+            f"/api/collections/{collection_id}",
+        )
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    raw_books = [
+        b
+        for b in (col_data or {}).get("books") or []
+        if isinstance(b, dict) and b.get("id")
+    ]
+    if hide_explicit:
+        raw_books = [b for b in raw_books if not _is_explicit_item(b)]
+
+    progress_map = _extract_progress_map(me_data or {})
+    items = [_normalize_item(b, secret, ctx, progress_map) for b in raw_books]
+    col_info = {
+        "id": str((col_data or {}).get("id") or collection_id),
+        "name": str((col_data or {}).get("name") or "Collection"),
+        "description": str((col_data or {}).get("description") or ""),
+        "num_books": len(items),
+    }
+    connection.send_result(msg["id"], {"collection": col_info, "items": items})
 
 
 @websocket_api.websocket_command(
