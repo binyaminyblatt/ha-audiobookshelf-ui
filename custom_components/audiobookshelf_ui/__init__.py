@@ -42,7 +42,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.7"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.8"
 _SVC_KEY = f"{DOMAIN}_svc_registered"
 _PENDING_CMD_KEY = f"{DOMAIN}_pending_cmd"
 
@@ -99,6 +99,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         websocket_api.async_register_command(hass, ws_item)
         websocket_api.async_register_command(hass, ws_author)
         websocket_api.async_register_command(hass, ws_series)
+        websocket_api.async_register_command(hass, ws_create_bookmark)
+        websocket_api.async_register_command(hass, ws_delete_bookmark)
         websocket_api.async_register_command(hass, ws_play)
         websocket_api.async_register_command(hass, ws_sync)
         websocket_api.async_register_command(hass, ws_remove_continue)
@@ -110,6 +112,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async def _svc_search_and_play(call: ServiceCall) -> dict[str, Any]:
             return await async_handle_search_and_play(hass, call)
 
+        async def _svc_open_page(call: ServiceCall) -> dict[str, Any]:
+            return await async_handle_open_page(hass, call)
+
+        async def _svc_player_control(call: ServiceCall) -> dict[str, Any]:
+            return await async_handle_player_control(hass, call)
+
         hass.services.async_register(
             DOMAIN,
             "search_and_play",
@@ -119,6 +127,46 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     vol.Required("query"): str,
                     vol.Optional("play", default=True): bool,
                     vol.Optional("user"): vol.Any(str, None),
+                }
+            ),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+        hass.services.async_register(
+            DOMAIN,
+            "open_page",
+            _svc_open_page,
+            schema=vol.Schema(
+                {
+                    vol.Optional("query", default=""): str,
+                    vol.Optional("kind", default="auto"): vol.In(
+                        ["auto", "author", "series", "book", "home", "library", "player"]
+                    ),
+                    vol.Optional("user"): vol.Any(str, None),
+                }
+            ),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
+        hass.services.async_register(
+            DOMAIN,
+            "player_control",
+            _svc_player_control,
+            schema=vol.Schema(
+                {
+                    vol.Required("command"): vol.In(
+                        [
+                            "play",
+                            "pause",
+                            "toggle",
+                            "skip_forward",
+                            "skip_backward",
+                            "next_chapter",
+                            "prev_chapter",
+                            "set_speed",
+                            "sleep_timer",
+                            "bookmark",
+                        ]
+                    ),
+                    vol.Optional("value"): vol.Any(int, float, str, None),
                 }
             ),
             supports_response=SupportsResponse.OPTIONAL,
@@ -787,7 +835,100 @@ async def ws_item(
         }
         for ep in (media.get("episodes") or [])
     ]
+    bookmarks = []
+    try:
+        me_data = await abs_request(hass, ctx, "GET", "/api/me")
+        for bm in (me_data or {}).get("bookmarks") or []:
+            if isinstance(bm, dict) and bm.get("libraryItemId") == msg["item_id"]:
+                bookmarks.append(
+                    {
+                        "time": float(bm.get("time") or 0),
+                        "title": str(bm.get("title") or "Bookmark"),
+                        "created_at": bm.get("createdAt"),
+                    }
+                )
+        bookmarks.sort(key=lambda b: b["time"])
+    except Exception:  # noqa: BLE001
+        pass
+    item["bookmarks"] = bookmarks
     connection.send_result(msg["id"], {"item": item})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/create_bookmark",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Required("item_id"): str,
+        vol.Required("time"): vol.Coerce(float),
+        vol.Optional("title", default="Bookmark"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_create_bookmark(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Create a bookmark on an Audiobookshelf item."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    bm_time = max(0, int(msg["time"]))
+    bm_title = (msg.get("title") or "").strip() or "Bookmark"
+    try:
+        res = await abs_request(
+            hass,
+            ctx,
+            "POST",
+            f"/api/me/item/{msg['item_id']}/bookmark",
+            json_body={"time": bm_time, "title": bm_title},
+        )
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Bookmark failed ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    connection.send_result(msg["id"], {"bookmark": res})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/delete_bookmark",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Required("item_id"): str,
+        vol.Required("time"): vol.Coerce(float),
+    }
+)
+@websocket_api.async_response
+async def ws_delete_bookmark(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Delete a bookmark on an Audiobookshelf item."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    bm_time = max(0, int(msg["time"]))
+    try:
+        await abs_request(
+            hass,
+            ctx,
+            "DELETE",
+            f"/api/me/item/{msg['item_id']}/bookmark/{bm_time}",
+        )
+    except AbsApiError as err:
+        connection.send_error(msg["id"], "abs_error", f"Delete bookmark failed ({err.status}): {err}")
+        return
+    except Exception as err:  # noqa: BLE001
+        connection.send_error(msg["id"], "abs_error", str(err))
+        return
+
+    connection.send_result(msg["id"], {"ok": True})
 
 
 @websocket_api.websocket_command(
@@ -1347,6 +1488,121 @@ async def async_handle_search_and_play(
     }
 
 
+async def async_handle_open_page(
+    hass: HomeAssistant, call: ServiceCall
+) -> dict[str, Any]:
+    """Handle audiobookshelf_ui.open_page service call (author, series, book, or tab)."""
+    query = str(call.data.get("query") or "").strip()
+    kind = str(call.data.get("kind") or "auto").strip().lower()
+    username = call.data.get("user")
+    ha_uid = call.context.user_id
+
+    if kind in ("home", "library", "player"):
+        cmd = {"action": "tab", "tab": kind, "ts": time.time()}
+        hass.data[_PENDING_CMD_KEY] = cmd
+        hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+        return {"opened": True, "kind": kind}
+
+    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
+    if ctx is None:
+        ctx = resolve_voice_user_context(hass, username)
+    if ctx is None:
+        return {"opened": False, "error": "No mapped Audiobookshelf user found."}
+
+    if not query:
+        return {"opened": False, "error": "Query is required for author/series/book."}
+
+    hide_explicit, _ = get_explicit_policy(hass, ctx.ha_user_id)
+    try:
+        libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
+    except Exception as err:  # noqa: BLE001
+        return {"opened": False, "error": str(err)}
+
+    lib_ids = [lib["id"] for lib in (libs_resp or {}).get("libraries") or [] if lib.get("id")]
+    for lib_id in lib_ids:
+        try:
+            data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{lib_id}/search",
+                params={"q": query, "limit": 5},
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        if kind in ("auto", "author") and data.get("authors"):
+            au = next((a for a in data["authors"] if isinstance(a, dict) and a.get("id")), None)
+            if au:
+                cmd = {
+                    "action": "open_author",
+                    "author_id": str(au["id"]),
+                    "author_name": str(au.get("name") or query),
+                    "library_id": lib_id,
+                    "ts": time.time(),
+                }
+                hass.data[_PENDING_CMD_KEY] = cmd
+                hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+                return {"opened": True, "kind": "author", "name": cmd["author_name"]}
+
+        if kind in ("auto", "series") and data.get("series"):
+            ser_entry = data["series"][0]
+            ser = ser_entry.get("series") if isinstance(ser_entry, dict) and "series" in ser_entry else ser_entry
+            if isinstance(ser, dict) and ser.get("id"):
+                cmd = {
+                    "action": "open_series",
+                    "series_id": str(ser["id"]),
+                    "series_name": str(ser.get("name") or query),
+                    "library_id": lib_id,
+                    "ts": time.time(),
+                }
+                hass.data[_PENDING_CMD_KEY] = cmd
+                hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+                return {"opened": True, "kind": "series", "name": cmd["series_name"]}
+
+        if kind in ("auto", "book"):
+            for key in ("book", "podcast"):
+                for entry in data.get(key) or []:
+                    it = entry.get("libraryItem") if isinstance(entry, dict) else None
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    if hide_explicit and _is_explicit_item(it):
+                        continue
+                    cmd = {
+                        "action": "search",
+                        "item_id": str(it["id"]),
+                        "query": query,
+                        "ts": time.time(),
+                    }
+                    hass.data[_PENDING_CMD_KEY] = cmd
+                    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+                    return {"opened": True, "kind": "book", "item_id": cmd["item_id"]}
+
+    cmd = {"action": "search", "query": query, "item_id": None, "ts": time.time()}
+    hass.data[_PENDING_CMD_KEY] = cmd
+    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+    return {"opened": False, "query": query}
+
+
+async def async_handle_player_control(
+    hass: HomeAssistant, call: ServiceCall
+) -> dict[str, Any]:
+    """Handle audiobookshelf_ui.player_control voice/automation commands."""
+    command = str(call.data["command"])
+    value = call.data.get("value")
+    cmd = {
+        "action": "player_control",
+        "command": command,
+        "value": value,
+        "ts": time.time(),
+    }
+    hass.data[_PENDING_CMD_KEY] = cmd
+    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+    return {"ok": True, "command": command, "value": value}
+
+
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/consume_command",
@@ -1580,6 +1836,121 @@ async def async_handle_search_and_play(
         "author": norm["author"],
         "action": cmd["action"],
     }
+
+
+async def async_handle_open_page(
+    hass: HomeAssistant, call: ServiceCall
+) -> dict[str, Any]:
+    """Handle audiobookshelf_ui.open_page service call (author, series, book, or tab)."""
+    query = str(call.data.get("query") or "").strip()
+    kind = str(call.data.get("kind") or "auto").strip().lower()
+    username = call.data.get("user")
+    ha_uid = call.context.user_id
+
+    if kind in ("home", "library", "player"):
+        cmd = {"action": "tab", "tab": kind, "ts": time.time()}
+        hass.data[_PENDING_CMD_KEY] = cmd
+        hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+        return {"opened": True, "kind": kind}
+
+    ctx = resolve_user_context(hass, ha_uid) if ha_uid else None
+    if ctx is None:
+        ctx = resolve_voice_user_context(hass, username)
+    if ctx is None:
+        return {"opened": False, "error": "No mapped Audiobookshelf user found."}
+
+    if not query:
+        return {"opened": False, "error": "Query is required for author/series/book."}
+
+    hide_explicit, _ = get_explicit_policy(hass, ctx.ha_user_id)
+    try:
+        libs_resp = await abs_request(hass, ctx, "GET", "/api/libraries")
+    except Exception as err:  # noqa: BLE001
+        return {"opened": False, "error": str(err)}
+
+    lib_ids = [lib["id"] for lib in (libs_resp or {}).get("libraries") or [] if lib.get("id")]
+    for lib_id in lib_ids:
+        try:
+            data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{lib_id}/search",
+                params={"q": query, "limit": 5},
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        if kind in ("auto", "author") and data.get("authors"):
+            au = next((a for a in data["authors"] if isinstance(a, dict) and a.get("id")), None)
+            if au:
+                cmd = {
+                    "action": "open_author",
+                    "author_id": str(au["id"]),
+                    "author_name": str(au.get("name") or query),
+                    "library_id": lib_id,
+                    "ts": time.time(),
+                }
+                hass.data[_PENDING_CMD_KEY] = cmd
+                hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+                return {"opened": True, "kind": "author", "name": cmd["author_name"]}
+
+        if kind in ("auto", "series") and data.get("series"):
+            ser_entry = data["series"][0]
+            ser = ser_entry.get("series") if isinstance(ser_entry, dict) and "series" in ser_entry else ser_entry
+            if isinstance(ser, dict) and ser.get("id"):
+                cmd = {
+                    "action": "open_series",
+                    "series_id": str(ser["id"]),
+                    "series_name": str(ser.get("name") or query),
+                    "library_id": lib_id,
+                    "ts": time.time(),
+                }
+                hass.data[_PENDING_CMD_KEY] = cmd
+                hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+                return {"opened": True, "kind": "series", "name": cmd["series_name"]}
+
+        if kind in ("auto", "book"):
+            for key in ("book", "podcast"):
+                for entry in data.get(key) or []:
+                    it = entry.get("libraryItem") if isinstance(entry, dict) else None
+                    if not isinstance(it, dict) or not it.get("id"):
+                        continue
+                    if hide_explicit and _is_explicit_item(it):
+                        continue
+                    cmd = {
+                        "action": "search",
+                        "item_id": str(it["id"]),
+                        "query": query,
+                        "ts": time.time(),
+                    }
+                    hass.data[_PENDING_CMD_KEY] = cmd
+                    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+                    return {"opened": True, "kind": "book", "item_id": cmd["item_id"]}
+
+    cmd = {"action": "search", "query": query, "item_id": None, "ts": time.time()}
+    hass.data[_PENDING_CMD_KEY] = cmd
+    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+    return {"opened": False, "query": query}
+
+
+async def async_handle_player_control(
+    hass: HomeAssistant, call: ServiceCall
+) -> dict[str, Any]:
+    """Handle audiobookshelf_ui.player_control voice/automation commands."""
+    command = str(call.data["command"])
+    value = call.data.get("value")
+    cmd = {
+        "action": "player_control",
+        "command": command,
+        "value": value,
+        "ts": time.time(),
+    }
+    hass.data[_PENDING_CMD_KEY] = cmd
+    hass.bus.async_fire(f"{DOMAIN}_command", cmd)
+    return {"ok": True, "command": command, "value": value}
 
 
 @websocket_api.websocket_command(

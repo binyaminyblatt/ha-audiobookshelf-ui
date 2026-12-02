@@ -22,3 +22,64 @@ search_and_play:
       required: false
       selector:
         text:
+
+open_page:
+  name: Open Audiobookshelf page
+  description: Open an author page, series page, book details, or tab on the Audiobookshelf UI card.
+  fields:
+    query:
+      name: Name or query
+      description: Author name, series name, or book title (not needed for home/library/player tabs).
+      required: false
+      example: "Brandon Sanderson"
+      selector:
+        text:
+    kind:
+      name: Page type
+      description: Type of page to open (auto, author, series, book, home, library, or player).
+      required: false
+      default: "auto"
+      selector:
+        select:
+          options:
+            - auto
+            - author
+            - series
+            - book
+            - home
+            - library
+            - player
+    user:
+      name: Audiobookshelf user
+      description: Optional Audiobookshelf username.
+      required: false
+      selector:
+        text:
+
+player_control:
+  name: Control Audiobookshelf player
+  description: Send playback controls (play, pause, skip, chapters, speed, sleep timer, or bookmark) to the active Audiobookshelf UI card.
+  fields:
+    command:
+      name: Command
+      description: Player control command.
+      required: true
+      selector:
+        select:
+          options:
+            - play
+            - pause
+            - toggle
+            - skip_forward
+            - skip_backward
+            - next_chapter
+            - prev_chapter
+            - set_speed
+            - sleep_timer
+            - bookmark
+    value:
+      name: Value
+      description: Optional value (seconds for skip, minutes for sleep_timer with 0=off / -1=end of chapter, speed multiplier like 1.5, or bookmark title).
+      required: false
+      selector:
+        text:
