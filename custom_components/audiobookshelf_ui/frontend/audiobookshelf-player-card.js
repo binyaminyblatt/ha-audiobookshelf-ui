@@ -317,6 +317,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._lastSyncWall = Date.now();
       this._startSyncTimer();
       this._updateMediaSessionPlaybackState("playing");
+      this._syncViewAssistHold(true);
       this._updatePlayerDom();
     });
 
@@ -328,6 +329,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._stopSyncTimer();
       this._syncProgress();
       this._updateMediaSessionPlaybackState("paused");
+      this._syncViewAssistHold(false);
       this._updatePlayerDom();
     });
 
@@ -355,6 +357,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         this._stopSyncTimer();
         this._syncProgress(true);
         this._updateMediaSessionPlaybackState("none");
+        this._syncViewAssistHold(false);
         this._updatePlayerDom();
       }
     });
@@ -896,6 +899,24 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     }
   }
 
+  _syncViewAssistHold(active) {
+    if (!this._hass) return;
+    const vaEntity =
+      localStorage.getItem("view_assist_sensor") || "sensor.vaca_echo_faux";
+    if (!this._hass.states?.[vaEntity]) return;
+    const currentPath =
+      window.location.pathname && window.location.pathname.includes("audiobooks")
+        ? window.location.pathname
+        : "/view-assist/audiobooks";
+    this._hass
+      .callService("view_assist", "set_state", {
+        entity_id: vaEntity,
+        hold_path: active ? currentPath : null,
+        mode: active ? "music" : "normal",
+      })
+      .catch(() => {});
+  }
+
   async _safeAudioPlay() {
     try {
       await this._audio.play();
@@ -923,6 +944,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
               seek: true,
             }
           );
+          this._syncViewAssistHold(true);
           this._showToast("Playing on Echo speaker (tap cover for browser audio)");
         } catch {
           this._showToast("Autoplay blocked — tap cover to play");
