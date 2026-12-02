@@ -65,6 +65,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._listenedSinceSync = 0;
     this._syncTimer = null;
     this._handoffEntity = "";
+    this._speakerFallbackAttempted = false;
+    this._autoplayBlocked = false;
     this._clientId = this._getOrCreateClientId();
     this._cmdUnsub = null;
 
@@ -345,7 +347,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         const nextTrack = this._session.tracks[this._trackIndex];
         this._audio.src = nextTrack.stream_url;
         this._audio.currentTime = 0;
-        this._audio.play().catch(() => {});
+        this._safeAudioPlay();
       } else {
         this._isPlaying = false;
         this._isBuffering = false;
@@ -878,6 +880,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       }
       this._session = session;
       this._showChapters = false;
+      this._speakerFallbackAttempted = false;
+      this._autoplayBlocked = false;
       this._listenedSinceSync = 0;
       this._lastPausedAt = 0;
       this._lastSyncWall = Date.now();
@@ -889,6 +893,44 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     } catch (err) {
       this._error = err?.message || "Failed to start playback.";
       this._render();
+    }
+  }
+
+  async _safeAudioPlay() {
+    try {
+      await this._audio.play();
+      this._autoplayBlocked = false;
+    } catch (err) {
+      if (err?.name !== "NotAllowedError") return;
+      this._autoplayBlocked = true;
+      this._isPlaying = false;
+      this._isBuffering = false;
+      const vaEntity =
+        localStorage.getItem("view_assist_sensor") || "sensor.vaca_echo_faux";
+      const vaAttrs = this._hass?.states?.[vaEntity]?.attributes;
+      const targetMp =
+        vaAttrs?.musicplayer_device || vaAttrs?.mediaplayer_device || "";
+      if (targetMp && this._hass && !this._speakerFallbackAttempted) {
+        this._speakerFallbackAttempted = true;
+        try {
+          await this._syncProgress();
+          await this._hass.callService(
+            "audiobookshelf_plus",
+            "continue_listening",
+            {
+              entity_id: targetMp,
+              user: this._me?.abs_username,
+              seek: true,
+            }
+          );
+          this._showToast("Playing on Echo speaker (tap cover for browser audio)");
+        } catch {
+          this._showToast("Autoplay blocked — tap cover to play");
+        }
+      } else {
+        this._showToast("Autoplay blocked — tap cover to play");
+      }
+      this._updatePlayerDom();
     }
   }
 
@@ -916,7 +958,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         // Ignore if metadata not ready yet
       }
       if (autoplay || this._isPlaying) {
-        this._audio.play().catch(() => {});
+        this._safeAudioPlay();
       }
       this._updatePlayerDom();
     };
@@ -943,7 +985,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         this._lastPausedAt = 0;
         this._seekGlobal(Math.max(0, this._globalTime - 5), true);
       } else {
-        this._audio.play().catch(() => {});
+        this._safeAudioPlay();
       }
     }
   }
@@ -1162,11 +1204,12 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     if (chapEl) chapEl.textContent = this._currentChapterTitle();
     const playBtn = root.querySelector("#btn-play-toggle");
     if (playBtn) {
-      playBtn.textContent = this._isBuffering
-        ? "⏳ Loading…"
-        : this._isPlaying
-        ? "⏸ Pause"
-        : "▶ Play";
+      playBtn.classList.toggle("playing", Boolean(this._isPlaying));
+      playBtn.title = this._isPlaying ? "Pause" : "Play";
+    }
+    const coverIcon = root.querySelector("#cover-play-icon");
+    if (coverIcon) {
+      coverIcon.textContent = this._isBuffering ? "⏳" : this._isPlaying ? "⏸" : "▶";
     }
     const miniPlay = root.querySelector("#mini-play-toggle");
     if (miniPlay) {
@@ -1636,20 +1679,77 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           color: #7dd3fc;
         }
         .player-wrap {
-          max-width: 680px;
+          max-width: 620px;
+          width: 100%;
           margin: 0 auto;
           display: flex;
           flex-direction: column;
           align-items: center;
-          gap: 14px;
+          gap: 10px;
           text-align: center;
+          box-sizing: border-box;
+        }
+        .player-stage {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 12px;
+          width: 100%;
+          max-width: 100%;
+        }
+        .side-controls {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          flex-shrink: 0;
+        }
+        .cover-play-btn {
+          position: relative;
+          padding: 0;
+          border: 2px solid rgba(96, 165, 250, 0.45);
+          border-radius: 16px;
+          background: rgba(15, 23, 42, 0.7);
+          cursor: pointer;
+          overflow: hidden;
+          flex-shrink: 0;
+          box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+          transition: transform 0.12s ease, border-color 0.15s ease;
+        }
+        .cover-play-btn:active {
+          transform: scale(0.97);
+        }
+        .cover-play-btn.playing {
+          border-color: #38bdf8;
         }
         .player-cover {
-          width: min(200px, 34vh);
-          height: min(200px, 34vh);
-          border-radius: 14px;
+          display: block;
+          width: min(176px, 34vh);
+          height: min(176px, 34vh);
           object-fit: cover;
-          box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+        }
+        .cover-placeholder {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 48px;
+          background: rgba(30, 41, 59, 0.85);
+          color: #94a3b8;
+        }
+        .cover-play-overlay {
+          position: absolute;
+          inset: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 40px;
+          color: #fff;
+          background: rgba(15, 23, 42, 0.34);
+          text-shadow: 0 2px 12px rgba(0, 0, 0, 0.75);
+          transition: background 0.15s ease, opacity 0.15s ease;
+        }
+        .cover-play-btn.playing .cover-play-overlay {
+          background: rgba(15, 23, 42, 0.16);
+          opacity: 0.72;
         }
         .player-title {
           font-size: 20px;
@@ -1694,11 +1794,16 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           color: #fff;
           border: 1px solid rgba(255,255,255,0.15);
           border-radius: 12px;
-          padding: 12px 16px;
-          font-size: 15px;
+          padding: 10px 14px;
+          font-size: 14px;
           font-weight: 600;
           cursor: pointer;
           min-width: 64px;
+        }
+        .ctrl-btn.compact {
+          padding: 10px 12px;
+          min-width: 72px;
+          font-size: 14px;
         }
         .ctrl-btn.primary {
           background: #3b82f6;
@@ -2473,7 +2578,26 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
       bodyHtml = `
         <div class="player-wrap">
-          ${this._session.cover_url ? `<img class="player-cover" src="${this._escape(this._session.cover_url)}" alt="" />` : ""}
+          <div class="player-stage">
+            <div class="side-controls">
+              ${chapters.length ? `<button class="ctrl-btn compact" id="btn-prev-chap" title="Previous chapter">⏮ Ch</button>` : ""}
+              <button class="ctrl-btn compact" data-skip="-30">-30s</button>
+              <button class="ctrl-btn compact" data-skip="-10">-10s</button>
+            </div>
+            <button class="cover-play-btn ${this._isPlaying ? "playing" : ""}" id="btn-play-toggle" title="${this._isPlaying ? "Pause" : "Play"}">
+              ${
+                this._session.cover_url
+                  ? `<img class="player-cover" src="${this._escape(this._session.cover_url)}" alt="" />`
+                  : `<div class="player-cover cover-placeholder">🎧</div>`
+              }
+              <span class="cover-play-overlay" id="cover-play-icon">${this._isBuffering ? "⏳" : this._isPlaying ? "⏸" : "▶"}</span>
+            </button>
+            <div class="side-controls">
+              ${chapters.length ? `<button class="ctrl-btn compact" id="btn-next-chap" title="Next chapter">Ch ⏭</button>` : ""}
+              <button class="ctrl-btn compact" data-skip="30">+30s</button>
+              <button class="ctrl-btn compact" data-skip="10">+10s</button>
+            </div>
+          </div>
           <div>
             <div class="player-title">${this._escape(this._session.title)}</div>
             <div class="player-sub">${this._escape(this._session.author)}</div>
@@ -2485,15 +2609,6 @@ class AudiobookshelfPlayerCard extends HTMLElement {
               <span id="time-elapsed">${this._fmtTime(this._globalTime)}</span>
               <span id="time-total">${this._fmtTime(dur)}</span>
             </div>
-          </div>
-          <div class="controls">
-            ${chapters.length ? `<button class="ctrl-btn" id="btn-prev-chap" title="Previous chapter">⏮ Ch</button>` : ""}
-            <button class="ctrl-btn" data-skip="-30">-30s</button>
-            <button class="ctrl-btn" data-skip="-10">-10s</button>
-            <button class="ctrl-btn primary" id="btn-play-toggle">${this._isBuffering ? "⏳ Loading…" : this._isPlaying ? "⏸ Pause" : "▶ Play"}</button>
-            <button class="ctrl-btn" data-skip="10">+10s</button>
-            <button class="ctrl-btn" data-skip="30">+30s</button>
-            ${chapters.length ? `<button class="ctrl-btn" id="btn-next-chap" title="Next chapter">Ch ⏭</button>` : ""}
           </div>
           <div class="player-actions">
             <button class="tab-btn" id="btn-speed">${this._playbackRate}x</button>
@@ -3072,7 +3187,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   }
 }
 
-customElements.define("audiobookshelf-player-card", AudiobookshelfPlayerCard);
+if (!customElements.get("audiobookshelf-player-card")) {
+  customElements.define("audiobookshelf-player-card", AudiobookshelfPlayerCard);
+}
 
 window.customCards = window.customCards || [];
 window.customCards.push({
