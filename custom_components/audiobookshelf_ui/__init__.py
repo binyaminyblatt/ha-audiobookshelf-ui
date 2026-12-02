@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hmac
 import logging
 import re
@@ -1027,18 +1028,49 @@ async def ws_series(
             "GET",
             f"/api/libraries/{library_id}/series/{series_id}",
         )
+        raw_books = [
+            b
+            for b in (ser_data or {}).get("books") or []
+            if isinstance(b, dict) and b.get("id")
+        ]
+        if not raw_books:
+            encoded_sid = base64.b64encode(series_id.encode("utf-8")).decode("ascii")
+            items_data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{library_id}/items",
+                params={"filter": f"series.{encoded_sid}", "limit": 100},
+            )
+            raw_books = [
+                b
+                for b in (items_data or {}).get("results") or []
+                if isinstance(b, dict) and b.get("id")
+            ]
+        ser_name = str((ser_data or {}).get("name") or "")
+        if not raw_books and ser_name:
+            search_data = await abs_request(
+                hass,
+                ctx,
+                "GET",
+                f"/api/libraries/{library_id}/search",
+                params={"q": ser_name, "limit": 10},
+            )
+            for ser_entry in (search_data or {}).get("series") or []:
+                ser_obj = ser_entry.get("series") if isinstance(ser_entry, dict) and "series" in ser_entry else ser_entry
+                if isinstance(ser_obj, dict) and ser_obj.get("id") == series_id:
+                    raw_books = [
+                        b
+                        for b in (ser_entry.get("books") or ser_obj.get("books") or [])
+                        if isinstance(b, dict) and b.get("id")
+                    ]
+                    break
     except AbsApiError as err:
         connection.send_error(msg["id"], "abs_error", f"Audiobookshelf error ({err.status}): {err}")
         return
     except Exception as err:  # noqa: BLE001
         connection.send_error(msg["id"], "abs_error", str(err))
         return
-
-    raw_books = [
-        b
-        for b in (ser_data or {}).get("books") or []
-        if isinstance(b, dict) and b.get("id")
-    ]
     if hide_explicit:
         raw_books = [b for b in raw_books if not _is_explicit_item(b)]
     raw_books.sort(key=lambda b: _series_seq_num(b, series_id))
