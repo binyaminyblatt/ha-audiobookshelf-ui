@@ -67,6 +67,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._handoffEntity = "";
     this._speakerFallbackAttempted = false;
     this._autoplayBlocked = false;
+    this._lastWatchedAudioTime = -1;
+    this._stalledTicks = 0;
+    this._syncTickCount = 0;
     this._clientId = this._getOrCreateClientId();
     this._cmdUnsub = null;
 
@@ -139,6 +142,11 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   disconnectedCallback() {
     this._stopSyncTimer();
     this._clearSleepTimer();
+    if (this._isPlaying && !this._audio.paused) {
+      this._audio.pause();
+    }
+    this._closeActiveSession();
+    this._syncViewAssistHold(false);
     if (this._libObserver) {
       this._libObserver.disconnect();
       this._libObserver = null;
@@ -314,6 +322,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._audio.addEventListener("play", () => {
       this._isPlaying = true;
       this._isBuffering = false;
+      this._lastWatchedAudioTime = this._audio.currentTime || 0;
+      this._stalledTicks = 0;
+      this._syncTickCount = 0;
       this._lastSyncWall = Date.now();
       this._startSyncTimer();
       this._updateMediaSessionPlaybackState("playing");
@@ -450,11 +461,58 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   _startSyncTimer() {
     this._stopSyncTimer();
     this._syncTimer = setInterval(() => {
-      if (this._isPlaying && this._session) {
+      if (!this._session) return;
+      if (!this._isPlaying || this._audio.paused || this._audio.ended) {
+        this._stalledTicks += 1;
+        if (this._stalledTicks >= 2 && this._session.session_id) {
+          this._isPlaying = false;
+          this._closeActiveSession();
+          this._syncViewAssistHold(false);
+          this._stopSyncTimer();
+          this._updatePlayerDom();
+        }
+        return;
+      }
+      const cur = this._audio.currentTime || 0;
+      if (cur > this._lastWatchedAudioTime + 0.05) {
+        this._lastWatchedAudioTime = cur;
+        this._stalledTicks = 0;
+      } else {
+        this._stalledTicks += 1;
+        if (this._stalledTicks >= 2) {
+          this._audio.pause();
+          this._isPlaying = false;
+          this._isBuffering = false;
+          this._closeActiveSession();
+          this._syncViewAssistHold(false);
+          this._stopSyncTimer();
+          this._updatePlayerDom();
+          return;
+        }
+      }
+      this._syncTickCount += 1;
+      if (this._syncTickCount % 3 === 0) {
         this._accumulateListened();
         this._syncProgress();
       }
-    }, 15000);
+    }, 5000);
+  }
+
+  _closeActiveSession() {
+    if (!this._hass || !this._session?.session_id) return;
+    const sid = this._session.session_id;
+    this._session.session_id = null;
+    this._hass
+      .callWS({
+        type: "audiobookshelf_ui/close_session",
+        abs_user_id: this._selectedAbsUserId,
+        session_id: sid,
+        current_time: this._globalTime,
+        duration: this._session.duration || 0,
+        time_listened: this._listenedSinceSync,
+      })
+      .catch(() => {});
+    this._listenedSinceSync = 0;
   }
 
   _stopSyncTimer() {
@@ -912,7 +970,6 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       .callService("view_assist", "set_state", {
         entity_id: vaEntity,
         hold_path: active ? currentPath : null,
-        mode: active ? "music" : "normal",
       })
       .catch(() => {});
   }
@@ -926,6 +983,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._autoplayBlocked = true;
       this._isPlaying = false;
       this._isBuffering = false;
+      this._closeActiveSession();
       const vaEntity =
         localStorage.getItem("view_assist_sensor") || "sensor.vaca_echo_faux";
       const vaAttrs = this._hass?.states?.[vaEntity]?.attributes;
