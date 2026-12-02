@@ -70,6 +70,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._lastWatchedAudioTime = -1;
     this._stalledTicks = 0;
     this._syncTickCount = 0;
+    this._bootstrapRetries = 0;
+    this._bootstrapRetryTimer = null;
+    this._voiceRetryTimer = null;
+    this._bootstrapping = false;
     this._clientId = this._getOrCreateClientId();
     this._cmdUnsub = null;
 
@@ -142,6 +146,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   disconnectedCallback() {
     this._stopSyncTimer();
     this._clearSleepTimer();
+    if (this._bootstrapRetryTimer) {
+      clearTimeout(this._bootstrapRetryTimer);
+      this._bootstrapRetryTimer = null;
+    }
+    if (this._voiceRetryTimer) {
+      clearTimeout(this._voiceRetryTimer);
+      this._voiceRetryTimer = null;
+    }
     if (this._isPlaying && !this._audio.paused) {
       this._audio.pause();
     }
@@ -161,12 +173,28 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   _subscribeVoiceCommands() {
     if (this._cmdUnsub || !this._hass?.connection?.subscribeMessage) return;
-    this._cmdUnsub = this._hass.connection.subscribeMessage(
+    if (this._voiceRetryTimer) {
+      clearTimeout(this._voiceRetryTimer);
+      this._voiceRetryTimer = null;
+    }
+    const sub = this._hass.connection.subscribeMessage(
       (cmd) => {
         if (cmd) this._applyVoiceCommand(cmd);
       },
       { type: "audiobookshelf_ui/subscribe_commands" }
     );
+    this._cmdUnsub = sub;
+    Promise.resolve(sub).catch(() => {
+      if (this._cmdUnsub === sub) {
+        this._cmdUnsub = null;
+      }
+      if (this.isConnected && !this._voiceRetryTimer) {
+        this._voiceRetryTimer = setTimeout(() => {
+          this._voiceRetryTimer = null;
+          this._subscribeVoiceCommands();
+        }, 3000);
+      }
+    });
   }
 
   async _applyVoiceCommand(cmd) {
@@ -566,7 +594,12 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   }
 
   async _bootstrap() {
-    if (!this._hass) return;
+    if (!this._hass || this._bootstrapping) return;
+    this._bootstrapping = true;
+    if (this._bootstrapRetryTimer) {
+      clearTimeout(this._bootstrapRetryTimer);
+      this._bootstrapRetryTimer = null;
+    }
     this._loading = true;
     this._error = null;
     this._render();
@@ -577,6 +610,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         abs_user_id: this._selectedAbsUserId,
         unlock_token: this._unlockToken,
       });
+      this._bootstrapRetries = 0;
+      this._subscribeVoiceCommands();
       this._me = me;
       if (!me.mapped) {
         this._loading = false;
@@ -610,8 +645,19 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         // Ignore if backend hasn't restarted yet
       }
     } catch (err) {
-      this._error = err?.message || "Failed to connect to Audiobookshelf UI backend.";
+      this._bootstrapRetries += 1;
+      const delayMs = Math.min(15000, 2000 * Math.pow(1.5, Math.min(this._bootstrapRetries - 1, 5)));
+      if (this.isConnected && this._bootstrapRetries <= 25) {
+        this._error = `Waiting for Home Assistant / Audiobookshelf… retrying (${this._bootstrapRetries})`;
+        this._bootstrapRetryTimer = setTimeout(() => {
+          this._bootstrapRetryTimer = null;
+          this._bootstrap();
+        }, delayMs);
+      } else {
+        this._error = err?.message || "Failed to connect to Audiobookshelf UI backend.";
+      }
     } finally {
+      this._bootstrapping = false;
       this._loading = false;
       this._render();
     }
