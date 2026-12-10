@@ -3407,3 +3407,440 @@ window.customCards.push({
   name: "Audiobookshelf Player Card",
   description: "Per-user Audiobookshelf browser and player backed by Audiobookshelf Plus user mappings.",
 });
+
+/* Persistent playback & floating Now-Playing indicator across Lovelace route changes */
+(() => {
+  function _absAccumulateListened(engine) {
+    if (engine.lastSyncWall > 0) {
+      const elapsed = (Date.now() - engine.lastSyncWall) / 1000;
+      if (elapsed > 0 && elapsed < 120) {
+        engine.listenedSinceSync += elapsed;
+      }
+    }
+    engine.lastSyncWall = Date.now();
+  }
+
+  async function _absSyncProgress(engine, isFinished = null) {
+    const hass = engine.hass || document.querySelector("home-assistant")?.hass;
+    if (!hass || !engine.session) return;
+    const timeListened = engine.listenedSinceSync;
+    engine.listenedSinceSync = 0;
+    try {
+      await hass.callWS({
+        type: "audiobookshelf_ui/sync",
+        abs_user_id: engine.selectedAbsUserId,
+        item_id: engine.session.item_id,
+        episode_id: engine.session.episode_id || null,
+        session_id: engine.session.session_id || null,
+        current_time: engine.globalTime,
+        duration: engine.session.duration || 0,
+        time_listened: timeListened,
+        is_finished: isFinished,
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function _absStopSyncTimer(engine) {
+    if (engine.syncTimer) {
+      clearInterval(engine.syncTimer);
+      engine.syncTimer = null;
+    }
+  }
+
+  function _absStartSyncTimer(engine) {
+    _absStopSyncTimer(engine);
+    engine.syncTimer = setInterval(() => {
+      if (engine.isPlaying && engine.session) {
+        _absAccumulateListened(engine);
+        _absSyncProgress(engine);
+      }
+    }, 15000);
+  }
+
+  function _absClearSleepTimer(engine) {
+    if (engine.sleepTimer) {
+      clearInterval(engine.sleepTimer);
+      engine.sleepTimer = null;
+    }
+    engine.sleepMode = "off";
+    engine.sleepEndsAt = 0;
+  }
+
+  function _updateAbsFloatingPill() {
+    if (typeof document === "undefined") return;
+    const engine = window.__absUiEngine;
+    if (!engine) return;
+    const onAudiobooksRoute = window.location.pathname.endsWith("/audiobooks");
+    const show = Boolean(
+      engine.session && engine.isPlaying && !engine.activeCard && !onAudiobooksRoute
+    );
+
+    let pill = document.getElementById("abs-ui-floating-player");
+    if (!show) {
+      if (pill) pill.style.display = "none";
+      return;
+    }
+
+    if (!document.getElementById("abs-ui-floating-style")) {
+      const st = document.createElement("style");
+      st.id = "abs-ui-floating-style";
+      st.textContent = `
+        @keyframes absUiBarPulse {
+          0%, 100% { transform: scaleY(0.45); opacity: 0.75; }
+          50% { transform: scaleY(1); opacity: 1; }
+        }
+        #abs-ui-floating-player {
+          position: fixed;
+          top: 12px;
+          right: 14px;
+          z-index: 9999;
+          display: inline-flex;
+          align-items: center;
+          gap: 9px;
+          padding: 8px 14px;
+          border-radius: 999px;
+          background: rgba(15, 23, 42, 0.88);
+          backdrop-filter: blur(10px);
+          -webkit-backdrop-filter: blur(10px);
+          border: 1px solid rgba(255, 213, 79, 0.55);
+          box-shadow: 0 4px 18px rgba(0, 0, 0, 0.4);
+          color: #ffffff;
+          font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
+          font-size: 13px;
+          font-weight: 500;
+          cursor: pointer;
+          user-select: none;
+          -webkit-tap-highlight-color: transparent;
+        }
+        #abs-ui-floating-player:active { transform: scale(0.97); }
+        #abs-ui-floating-player .abs-eq {
+          display: inline-flex;
+          align-items: flex-end;
+          gap: 2px;
+          height: 14px;
+        }
+        #abs-ui-floating-player .abs-eq span {
+          width: 3px;
+          height: 14px;
+          border-radius: 2px;
+          background: #ffd54f;
+          transform-origin: bottom;
+          animation: absUiBarPulse 0.9s ease-in-out infinite;
+        }
+        #abs-ui-floating-player .abs-eq span:nth-child(2) { animation-delay: 0.2s; }
+        #abs-ui-floating-player .abs-eq span:nth-child(3) { animation-delay: 0.4s; }
+        #abs-ui-floating-player .abs-fp-title {
+          max-width: 160px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+      `;
+      document.head.appendChild(st);
+    }
+
+    if (!pill) {
+      pill = document.createElement("div");
+      pill.id = "abs-ui-floating-player";
+      pill.setAttribute("role", "button");
+      pill.setAttribute("title", "Return to Audiobooks");
+      pill.innerHTML =
+        `<span class="abs-eq"><span></span><span></span><span></span></span>` +
+        `<span class="abs-fp-title"></span>`;
+      pill.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const eng = window.__absUiEngine;
+        if (!eng) return;
+        eng.openPlayerOnMount = true;
+        const target =
+          eng.lastRoute ||
+          (window.location.pathname.startsWith("/grandparents-kitchen")
+            ? "/grandparents-kitchen/audiobooks"
+            : "/view-assist/audiobooks");
+        window.history.pushState(null, "", target);
+        window.dispatchEvent(new Event("location-changed", { composed: true }));
+      });
+      document.body.appendChild(pill);
+    }
+
+    const titleEl = pill.querySelector(".abs-fp-title");
+    if (titleEl) {
+      titleEl.textContent = engine.session?.title || "Playing";
+    }
+    pill.style.display = "inline-flex";
+  }
+
+  function _getAbsEngine() {
+    if (window.__absUiEngine) return window.__absUiEngine;
+    const audio = new Audio();
+    audio.preload = "auto";
+    const engine = {
+      audio,
+      session: null,
+      trackIndex: 0,
+      globalTime: 0,
+      isPlaying: false,
+      isBuffering: false,
+      lastSyncWall: 0,
+      listenedSinceSync: 0,
+      syncTimer: null,
+      sleepMode: "off",
+      sleepEndsAt: 0,
+      sleepTimer: null,
+      lastPausedAt: 0,
+      selectedAbsUserId: null,
+      hass: null,
+      userId: null,
+      lastRoute: null,
+      activeCard: null,
+      openPlayerOnMount: false,
+    };
+    window.__absUiEngine = engine;
+
+    audio.addEventListener("loadstart", () => {
+      if (!engine.session) return;
+      engine.isBuffering = true;
+      engine.activeCard?._updatePlayerDom();
+    });
+    audio.addEventListener("waiting", () => {
+      if (!engine.session) return;
+      engine.isBuffering = true;
+      engine.activeCard?._updatePlayerDom();
+    });
+    audio.addEventListener("canplay", () => {
+      engine.isBuffering = false;
+      engine.activeCard?._updatePlayerDom();
+    });
+    audio.addEventListener("playing", () => {
+      engine.isBuffering = false;
+      engine.activeCard?._updatePlayerDom();
+    });
+    audio.addEventListener("play", () => {
+      engine.isPlaying = true;
+      engine.isBuffering = false;
+      engine.lastSyncWall = Date.now();
+      _absStartSyncTimer(engine);
+      engine.activeCard?._updateMediaSessionPlaybackState("playing");
+      engine.activeCard?._updatePlayerDom();
+      _updateAbsFloatingPill();
+    });
+    audio.addEventListener("pause", () => {
+      engine.isPlaying = false;
+      engine.isBuffering = false;
+      engine.lastPausedAt = Date.now();
+      _absAccumulateListened(engine);
+      _absStopSyncTimer(engine);
+      _absSyncProgress(engine);
+      engine.activeCard?._updateMediaSessionPlaybackState("paused");
+      engine.activeCard?._updatePlayerDom();
+      _updateAbsFloatingPill();
+    });
+    audio.addEventListener("timeupdate", () => {
+      if (!engine.session) return;
+      const track = engine.session.tracks[engine.trackIndex];
+      if (!track) return;
+      engine.globalTime = track.start_offset + (engine.audio.currentTime || 0);
+      engine.activeCard?._updateMediaSessionPosition();
+      engine.activeCard?._updatePlayerDom();
+    });
+    audio.addEventListener("ended", () => {
+      if (!engine.session) return;
+      if (engine.trackIndex + 1 < engine.session.tracks.length) {
+        engine.trackIndex += 1;
+        const nextTrack = engine.session.tracks[engine.trackIndex];
+        engine.audio.src = nextTrack.stream_url;
+        engine.audio.currentTime = 0;
+        engine.audio.play().catch(() => {});
+      } else {
+        engine.isPlaying = false;
+        engine.isBuffering = false;
+        engine.globalTime = engine.session.duration || engine.globalTime;
+        _absStopSyncTimer(engine);
+        _absSyncProgress(engine, true);
+        engine.activeCard?._updateMediaSessionPlaybackState("none");
+        engine.activeCard?._updatePlayerDom();
+        _updateAbsFloatingPill();
+      }
+    });
+    audio.addEventListener("error", () => {
+      engine.isPlaying = false;
+      engine.isBuffering = false;
+      _absStopSyncTimer(engine);
+      engine.activeCard?._updatePlayerDom();
+      _updateAbsFloatingPill();
+    });
+
+    if (!window.__absUiRouteHooked) {
+      window.__absUiRouteHooked = true;
+      window.addEventListener("location-changed", _updateAbsFloatingPill);
+      window.addEventListener("popstate", _updateAbsFloatingPill);
+    }
+    return engine;
+  }
+
+  const proto = AudiobookshelfPlayerCard.prototype;
+  if (proto.__absPersistentPatched) return;
+  proto.__absPersistentPatched = true;
+
+  const proxyProps = [
+    ["_session", "session", true],
+    ["_trackIndex", "trackIndex", false],
+    ["_globalTime", "globalTime", false],
+    ["_isPlaying", "isPlaying", true],
+    ["_isBuffering", "isBuffering", false],
+    ["_lastSyncWall", "lastSyncWall", false],
+    ["_listenedSinceSync", "listenedSinceSync", false],
+    ["_syncTimer", "syncTimer", false],
+    ["_sleepMode", "sleepMode", false],
+    ["_sleepEndsAt", "sleepEndsAt", false],
+    ["_sleepTimer", "sleepTimer", false],
+    ["_lastPausedAt", "lastPausedAt", false],
+  ];
+
+  Object.defineProperty(proto, "_audio", {
+    get() {
+      return _getAbsEngine().audio;
+    },
+    set() {},
+    configurable: true,
+  });
+
+  for (const [cardProp, engProp, triggersPill] of proxyProps) {
+    Object.defineProperty(proto, cardProp, {
+      get() {
+        return _getAbsEngine()[engProp];
+      },
+      set(val) {
+        if (!this._absReady) return;
+        _getAbsEngine()[engProp] = val;
+        if (triggersPill) _updateAbsFloatingPill();
+      },
+      configurable: true,
+    });
+  }
+
+  proto._bindAudioEvents = function () {
+    _getAbsEngine();
+    this._absReady = true;
+  };
+
+  const origHassDesc = Object.getOwnPropertyDescriptor(proto, "hass");
+  if (origHassDesc && origHassDesc.set) {
+    const origSetHass = origHassDesc.set;
+    Object.defineProperty(proto, "hass", {
+      get: origHassDesc.get,
+      set(hass) {
+        const eng = _getAbsEngine();
+        eng.hass = hass;
+        const newUserId = hass?.user?.id;
+        if (eng.userId && newUserId && newUserId !== eng.userId && eng.session) {
+          if (eng.isPlaying) eng.audio.pause();
+          eng.audio.removeAttribute("src");
+          eng.audio.load();
+          eng.session = null;
+          eng.isPlaying = false;
+          eng.globalTime = 0;
+        }
+        if (newUserId) eng.userId = newUserId;
+        origSetHass.call(this, hass);
+        eng.selectedAbsUserId = this._selectedAbsUserId;
+        if (eng.openPlayerOnMount && eng.session) {
+          this._tab = "player";
+          eng.openPlayerOnMount = false;
+          this._render();
+        }
+      },
+      configurable: true,
+    });
+  }
+
+  const origConnected = proto.connectedCallback;
+  proto.connectedCallback = function () {
+    const eng = _getAbsEngine();
+    eng.activeCard = this;
+    eng.lastRoute = window.location.pathname || "/grandparents-kitchen/audiobooks";
+    if (typeof origConnected === "function") origConnected.call(this);
+    if (eng.openPlayerOnMount && eng.session) {
+      this._tab = "player";
+      eng.openPlayerOnMount = false;
+      this._render();
+    }
+    _updateAbsFloatingPill();
+  };
+
+  proto.disconnectedCallback = function () {
+    const eng = _getAbsEngine();
+    if (eng.activeCard === this) eng.activeCard = null;
+    if (this._libObserver) {
+      this._libObserver.disconnect();
+      this._libObserver = null;
+    }
+    if (this._cmdUnsub) {
+      Promise.resolve(this._cmdUnsub)
+        .then((unsub) => {
+          if (typeof unsub === "function") unsub();
+        })
+        .catch(() => {});
+      this._cmdUnsub = null;
+    }
+    _updateAbsFloatingPill();
+  };
+
+  proto._accumulateListened = function () {
+    _absAccumulateListened(_getAbsEngine());
+  };
+  proto._startSyncTimer = function () {
+    _absStartSyncTimer(_getAbsEngine());
+  };
+  proto._stopSyncTimer = function () {
+    _absStopSyncTimer(_getAbsEngine());
+  };
+  proto._clearSleepTimer = function () {
+    _absClearSleepTimer(_getAbsEngine());
+  };
+  proto._startSleepTimer = function (mode) {
+    const eng = _getAbsEngine();
+    _absClearSleepTimer(eng);
+    eng.sleepMode = mode;
+    if (mode === "off") {
+      this._render();
+      return;
+    }
+    if (mode === "chapter") {
+      const idx = this._currentChapterIndex();
+      const chEnd = idx >= 0 ? eng.session.chapters[idx].end : 0;
+      const remMs = Math.max(5000, ((chEnd - eng.globalTime) / this._playbackRate) * 1000);
+      eng.sleepEndsAt = Date.now() + remMs;
+    } else {
+      eng.sleepEndsAt = Date.now() + Number(mode) * 60 * 1000;
+    }
+    eng.sleepTimer = setInterval(() => {
+      if (Date.now() >= eng.sleepEndsAt) {
+        _absClearSleepTimer(eng);
+        if (eng.isPlaying) eng.audio.pause();
+        eng.activeCard?._render();
+      } else {
+        const card = eng.activeCard;
+        const el = card?.shadowRoot?.querySelector("#btn-sleep");
+        if (el) el.textContent = card._sleepLabel();
+      }
+    }, 1000);
+    this._render();
+  };
+  proto._syncProgress = async function (isFinished = null) {
+    const eng = _getAbsEngine();
+    eng.selectedAbsUserId = this._selectedAbsUserId;
+    await _absSyncProgress(eng, isFinished);
+  };
+
+  const origSwitch = proto._switchProfile;
+  if (typeof origSwitch === "function") {
+    proto._switchProfile = async function (newAbsUserId) {
+      await origSwitch.call(this, newAbsUserId);
+      _getAbsEngine().selectedAbsUserId = this._selectedAbsUserId;
+    };
+  }
+})();
