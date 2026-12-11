@@ -3472,9 +3472,13 @@ window.customCards.push({
     if (typeof document === "undefined") return;
     const engine = window.__absUiEngine;
     if (!engine) return;
-    const onAudiobooksRoute = window.location.pathname.endsWith("/audiobooks");
+    const onAudiobooksRoute = (window.location.pathname || "").includes("/audiobooks");
+    const cardConnected = Boolean(engine.activeCard && engine.activeCard.isConnected);
+    const audioActive = Boolean(
+      engine.isPlaying || (engine.audio && !engine.audio.paused && !engine.audio.ended)
+    );
     const show = Boolean(
-      engine.session && engine.isPlaying && !engine.activeCard && !onAudiobooksRoute
+      engine.session && audioActive && !cardConnected && !onAudiobooksRoute
     );
 
     let pill = document.getElementById("abs-ui-floating-player");
@@ -3495,7 +3499,7 @@ window.customCards.push({
           position: fixed;
           top: 12px;
           right: 14px;
-          z-index: 9999;
+          z-index: 99999;
           display: inline-flex;
           align-items: center;
           gap: 9px;
@@ -3573,10 +3577,32 @@ window.customCards.push({
     pill.style.display = "inline-flex";
   }
 
+  function _scheduleAbsPillUpdate() {
+    _updateAbsFloatingPill();
+    setTimeout(_updateAbsFloatingPill, 80);
+    setTimeout(_updateAbsFloatingPill, 300);
+  }
+
   function _getAbsEngine() {
-    if (window.__absUiEngine) return window.__absUiEngine;
+    if (window.__absUiEngine) {
+      if (
+        typeof document !== "undefined" &&
+        document.body &&
+        window.__absUiEngine.audio &&
+        !window.__absUiEngine.audio.isConnected
+      ) {
+        window.__absUiEngine.audio.style.display = "none";
+        document.body.appendChild(window.__absUiEngine.audio);
+      }
+      return window.__absUiEngine;
+    }
     const audio = new Audio();
     audio.preload = "auto";
+    audio.id = "abs-ui-persistent-audio";
+    audio.style.display = "none";
+    if (typeof document !== "undefined" && document.body) {
+      document.body.appendChild(audio);
+    }
     const engine = {
       audio,
       session: null,
@@ -3675,8 +3701,8 @@ window.customCards.push({
 
     if (!window.__absUiRouteHooked) {
       window.__absUiRouteHooked = true;
-      window.addEventListener("location-changed", _updateAbsFloatingPill);
-      window.addEventListener("popstate", _updateAbsFloatingPill);
+      window.addEventListener("location-changed", _scheduleAbsPillUpdate);
+      window.addEventListener("popstate", _scheduleAbsPillUpdate);
     }
     return engine;
   }
@@ -3761,14 +3787,18 @@ window.customCards.push({
   proto.connectedCallback = function () {
     const eng = _getAbsEngine();
     eng.activeCard = this;
-    eng.lastRoute = window.location.pathname || "/grandparents-kitchen/audiobooks";
+    if ((window.location.pathname || "").includes("/audiobooks")) {
+      eng.lastRoute = window.location.pathname;
+    } else if (!eng.lastRoute) {
+      eng.lastRoute = "/grandparents-kitchen/audiobooks";
+    }
     if (typeof origConnected === "function") origConnected.call(this);
     if (eng.openPlayerOnMount && eng.session) {
       this._tab = "player";
       eng.openPlayerOnMount = false;
       this._render();
     }
-    _updateAbsFloatingPill();
+    _scheduleAbsPillUpdate();
   };
 
   proto.disconnectedCallback = function () {
@@ -3786,7 +3816,7 @@ window.customCards.push({
         .catch(() => {});
       this._cmdUnsub = null;
     }
-    _updateAbsFloatingPill();
+    _scheduleAbsPillUpdate();
   };
 
   proto._accumulateListened = function () {
