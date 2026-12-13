@@ -146,6 +146,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   connectedCallback() {
     this._disconnected = false;
+    if (typeof this._absOnConnected === "function") {
+      this._absOnConnected();
+      return;
+    }
     if (this._hass && (!this._me || this._error) && !this._bootstrapping && !this._bootstrapRetryTimer) {
       this._bootstrap();
     }
@@ -156,8 +160,6 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   disconnectedCallback() {
     this._disconnected = true;
-    this._stopSyncTimer();
-    this._clearSleepTimer();
     if (this._bootstrapRetryTimer) {
       clearTimeout(this._bootstrapRetryTimer);
       this._bootstrapRetryTimer = null;
@@ -166,11 +168,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       clearTimeout(this._voiceRetryTimer);
       this._voiceRetryTimer = null;
     }
-    if (this._isPlaying && !this._audio.paused) {
-      this._audio.pause();
+    if (typeof this._absOnDisconnected === "function") {
+      this._absOnDisconnected();
+      return;
     }
-    this._closeActiveSession();
-    this._syncViewAssistHold(false);
     if (this._libObserver) {
       this._libObserver.disconnect();
       this._libObserver = null;
@@ -2863,7 +2864,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         <div class="topbar">
           <div class="brand">
             <span id="brand-trigger">Audiobookshelf</span>
-            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.18</span>
+            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.19</span>
             ${this._renderUserBadge()}
             ${relockBtn}
           </div>
@@ -3784,8 +3785,7 @@ window.customCards.push({
     });
   }
 
-  const origConnected = proto.connectedCallback;
-  proto.connectedCallback = function () {
+  proto._absOnConnected = function () {
     const eng = _getAbsEngine();
     eng.activeCard = this;
     if ((window.location.pathname || "").includes("/audiobooks")) {
@@ -3793,7 +3793,12 @@ window.customCards.push({
     } else if (!eng.lastRoute) {
       eng.lastRoute = "/grandparents-kitchen/audiobooks";
     }
-    if (typeof origConnected === "function") origConnected.call(this);
+    if (this._hass && (!this._me || this._error) && !this._bootstrapping && !this._bootstrapRetryTimer) {
+      this._bootstrap();
+    }
+    if (this._hass && !this._cmdUnsub && !this._voiceRetryTimer) {
+      this._subscribeVoiceCommands();
+    }
     if (eng.openPlayerOnMount && eng.session) {
       this._tab = "player";
       eng.openPlayerOnMount = false;
@@ -3802,7 +3807,7 @@ window.customCards.push({
     _scheduleAbsPillUpdate();
   };
 
-  proto.disconnectedCallback = function () {
+  proto._absOnDisconnected = function () {
     const eng = _getAbsEngine();
     if (eng.activeCard === this) eng.activeCard = null;
     if (this._libObserver) {
