@@ -43,7 +43,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.13"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.17"
 _SVC_KEY = f"{DOMAIN}_svc_registered"
 _PENDING_CMD_KEY = f"{DOMAIN}_pending_cmd"
 
