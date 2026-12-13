@@ -1019,13 +1019,18 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   _syncViewAssistHold(active) {
     if (!this._hass) return;
-    const vaEntity =
-      localStorage.getItem("view_assist_sensor") || "sensor.vaca_echo_faux";
-    if (!this._hass.states?.[vaEntity]) return;
+    let vaEntity = null;
+    try {
+      vaEntity = this._config?.view_assist_sensor || localStorage.getItem("view_assist_sensor");
+    } catch {
+      vaEntity = this._config?.view_assist_sensor || null;
+    }
+    if (!vaEntity || !this._hass.states?.[vaEntity]) return;
     const currentPath =
       window.location.pathname && window.location.pathname.includes("audiobooks")
         ? window.location.pathname
-        : "/view-assist/audiobooks";
+        : "";
+    if (active && !currentPath) return;
     this._hass
       .callService("view_assist", "set_state", {
         entity_id: vaEntity,
@@ -1044,9 +1049,13 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._isPlaying = false;
       this._isBuffering = false;
       this._closeActiveSession();
-      const vaEntity =
-        localStorage.getItem("view_assist_sensor") || "sensor.vaca_echo_faux";
-      const vaAttrs = this._hass?.states?.[vaEntity]?.attributes;
+      let vaEntity = null;
+      try {
+        vaEntity = this._config?.view_assist_sensor || localStorage.getItem("view_assist_sensor");
+      } catch {
+        vaEntity = this._config?.view_assist_sensor || null;
+      }
+      const vaAttrs = vaEntity ? this._hass?.states?.[vaEntity]?.attributes : null;
       const targetMp =
         vaAttrs?.musicplayer_device || vaAttrs?.mediaplayer_device || "";
       if (targetMp && this._hass && !this._speakerFallbackAttempted) {
@@ -1063,7 +1072,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
             }
           );
           this._syncViewAssistHold(true);
-          this._showToast("Playing on Echo speaker (tap cover for browser audio)");
+          this._showToast("Playing on speaker (tap cover for browser audio)");
         } catch {
           this._showToast("Autoplay blocked — tap cover to play");
         }
@@ -2865,7 +2874,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         <div class="topbar">
           <div class="brand">
             <span id="brand-trigger">Audiobookshelf</span>
-            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.20</span>
+            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.21</span>
             ${this._renderUserBadge()}
             ${relockBtn}
           </div>
@@ -3564,11 +3573,8 @@ window.customCards.push({
         const eng = window.__absUiEngine;
         if (!eng) return;
         eng.openPlayerOnMount = true;
-        const target =
-          eng.lastRoute ||
-          (window.location.pathname.startsWith("/grandparents-kitchen")
-            ? "/grandparents-kitchen/audiobooks"
-            : "/view-assist/audiobooks");
+        const target = eng.lastRoute;
+        if (!target) return;
         window.history.pushState(null, "", target);
         window.dispatchEvent(new Event("location-changed", { composed: true }));
       });
@@ -3909,10 +3915,8 @@ window.customCards.push({
   proto._absOnConnected = function () {
     const eng = _getAbsEngine();
     eng.activeCard = this;
-    if ((window.location.pathname || "").includes("/audiobooks")) {
+    if (window.location.pathname && window.location.pathname !== "/") {
       eng.lastRoute = window.location.pathname;
-    } else if (!eng.lastRoute) {
-      eng.lastRoute = "/grandparents-kitchen/audiobooks";
     }
     if (this._hass && (!this._me || this._error) && !this._bootstrapping && !this._bootstrapRetryTimer) {
       this._bootstrap();
