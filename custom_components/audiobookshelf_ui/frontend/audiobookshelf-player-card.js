@@ -3632,6 +3632,7 @@ window.customCards.push({
       duckPauseInProgress: false,
       duckResumeTimer: null,
       assistDuckUnsub: null,
+      duckSatellite: null,
     };
     window.__absUiEngine = engine;
 
@@ -3728,22 +3729,65 @@ window.customCards.push({
     return engine;
   }
 
-  function _ensureAssistDucking(engine, hass) {
-    if (!engine || engine.assistDuckUnsub || !hass?.connection?.subscribeEvents) return;
-    const isGrandparentsTablet =
-      (window.location.pathname || "").startsWith("/grandparents-kitchen") ||
-      (engine.lastRoute || "").startsWith("/grandparents-kitchen");
-    if (!isGrandparentsTablet) return;
+  function _resolveDuckSatellite(engine, hass, config) {
+    if (config && typeof config.assist_satellite === "string" && config.assist_satellite.startsWith("assist_satellite.")) {
+      return config.assist_satellite;
+    }
+    try {
+      const saved = localStorage.getItem("abs_ui_assist_satellite");
+      if (saved && saved.startsWith("assist_satellite.")) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      const vaEntity = localStorage.getItem("view_assist_sensor");
+      const attrs = vaEntity && hass?.states?.[vaEntity]?.attributes;
+      if (attrs) {
+        const candidate = attrs.assist_satellite || attrs.satellite_entity || attrs.satellite;
+        if (typeof candidate === "string" && candidate.startsWith("assist_satellite.")) {
+          return candidate;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    const states = hass?.states || {};
+    const satellites = Object.keys(states).filter((id) => id.startsWith("assist_satellite."));
+    if (satellites.length === 1) return satellites[0];
+    if (satellites.length > 1) {
+      const route = (window.location.pathname || engine.lastRoute || "").toLowerCase();
+      const slug = route.split("/").filter(Boolean)[0] || "";
+      const tokens = slug.split(/[-_]/).filter((t) => t.length >= 4);
+      if (tokens.length) {
+        let bestId = null;
+        let bestScore = 0;
+        for (const id of satellites) {
+          const hay = `${id} ${states[id]?.attributes?.friendly_name || ""}`.toLowerCase();
+          let score = 0;
+          for (const tok of tokens) {
+            if (hay.includes(tok)) score += 1;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestId = id;
+          }
+        }
+        if (bestId) return bestId;
+      }
+    }
+    return null;
+  }
 
-    const TARGET_SATELLITE = "assist_satellite.grandparents_tablet";
+  function _ensureAssistDucking(engine, hass, config) {
+    if (!engine || !hass?.connection?.subscribeEvents) return;
+    const resolved = _resolveDuckSatellite(engine, hass, config);
+    if (resolved) engine.duckSatellite = resolved;
+    if (engine.assistDuckUnsub || !engine.duckSatellite) return;
+
     engine.assistDuckUnsub = hass.connection
       .subscribeEvents((ev) => {
         const data = ev?.data;
-        if (!data || data.entity_id !== TARGET_SATELLITE) return;
-        const onGp =
-          (window.location.pathname || "").startsWith("/grandparents-kitchen") ||
-          (engine.lastRoute || "").startsWith("/grandparents-kitchen");
-        if (!onGp) return;
+        if (!data || !engine.duckSatellite || data.entity_id !== engine.duckSatellite) return;
 
         const oldState = data.old_state?.state;
         const newState = data.new_state?.state;
@@ -3839,7 +3883,7 @@ window.customCards.push({
       set(hass) {
         const eng = _getAbsEngine();
         eng.hass = hass;
-        _ensureAssistDucking(eng, hass);
+        _ensureAssistDucking(eng, hass, this._config);
         const newUserId = hass?.user?.id;
         if (eng.userId && newUserId && newUserId !== eng.userId && eng.session) {
           if (eng.isPlaying) eng.audio.pause();
