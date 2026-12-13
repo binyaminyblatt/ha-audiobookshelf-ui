@@ -244,6 +244,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         if (!this._isPlaying) this._togglePlay();
         break;
       case "pause":
+        if (window.__absUiEngine) window.__absUiEngine.duckedByAssistant = false;
         if (this._isPlaying) this._audio.pause();
         break;
       case "toggle":
@@ -2864,7 +2865,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         <div class="topbar">
           <div class="brand">
             <span id="brand-trigger">Audiobookshelf</span>
-            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.19</span>
+            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.20</span>
             ${this._renderUserBadge()}
             ${relockBtn}
           </div>
@@ -3477,7 +3478,9 @@ window.customCards.push({
     const onAudiobooksRoute = (window.location.pathname || "").includes("/audiobooks");
     const cardConnected = Boolean(engine.activeCard && engine.activeCard.isConnected);
     const audioActive = Boolean(
-      engine.isPlaying || (engine.audio && !engine.audio.paused && !engine.audio.ended)
+      engine.isPlaying ||
+      engine.duckedByAssistant ||
+      (engine.audio && !engine.audio.paused && !engine.audio.ended)
     );
     const show = Boolean(
       engine.session && audioActive && !cardConnected && !onAudiobooksRoute
@@ -3625,6 +3628,10 @@ window.customCards.push({
       lastRoute: null,
       activeCard: null,
       openPlayerOnMount: false,
+      duckedByAssistant: false,
+      duckPauseInProgress: false,
+      duckResumeTimer: null,
+      assistDuckUnsub: null,
     };
     window.__absUiEngine = engine;
 
@@ -3649,6 +3656,11 @@ window.customCards.push({
     audio.addEventListener("play", () => {
       engine.isPlaying = true;
       engine.isBuffering = false;
+      engine.duckedByAssistant = false;
+      if (engine.duckResumeTimer) {
+        clearTimeout(engine.duckResumeTimer);
+        engine.duckResumeTimer = null;
+      }
       engine.lastSyncWall = Date.now();
       _absStartSyncTimer(engine);
       engine.activeCard?._updateMediaSessionPlaybackState("playing");
@@ -3658,6 +3670,13 @@ window.customCards.push({
     audio.addEventListener("pause", () => {
       engine.isPlaying = false;
       engine.isBuffering = false;
+      if (!engine.duckPauseInProgress) {
+        engine.duckedByAssistant = false;
+        if (engine.duckResumeTimer) {
+          clearTimeout(engine.duckResumeTimer);
+          engine.duckResumeTimer = null;
+        }
+      }
       engine.lastPausedAt = Date.now();
       _absAccumulateListened(engine);
       _absStopSyncTimer(engine);
@@ -3707,6 +3726,63 @@ window.customCards.push({
       window.addEventListener("popstate", _scheduleAbsPillUpdate);
     }
     return engine;
+  }
+
+  function _ensureAssistDucking(engine, hass) {
+    if (!engine || engine.assistDuckUnsub || !hass?.connection?.subscribeEvents) return;
+    const isGrandparentsTablet =
+      (window.location.pathname || "").startsWith("/grandparents-kitchen") ||
+      (engine.lastRoute || "").startsWith("/grandparents-kitchen");
+    if (!isGrandparentsTablet) return;
+
+    const TARGET_SATELLITE = "assist_satellite.grandparents_tablet";
+    engine.assistDuckUnsub = hass.connection
+      .subscribeEvents((ev) => {
+        const data = ev?.data;
+        if (!data || data.entity_id !== TARGET_SATELLITE) return;
+        const onGp =
+          (window.location.pathname || "").startsWith("/grandparents-kitchen") ||
+          (engine.lastRoute || "").startsWith("/grandparents-kitchen");
+        if (!onGp) return;
+
+        const oldState = data.old_state?.state;
+        const newState = data.new_state?.state;
+
+        if (newState === "listening") {
+          if (engine.duckResumeTimer) {
+            clearTimeout(engine.duckResumeTimer);
+            engine.duckResumeTimer = null;
+          }
+          if (engine.isPlaying || (!engine.audio.paused && !engine.audio.ended)) {
+            engine.duckedByAssistant = true;
+            engine.duckPauseInProgress = true;
+            try {
+              engine.audio.pause();
+            } finally {
+              engine.duckPauseInProgress = false;
+            }
+          }
+        } else if (
+          newState === "idle" &&
+          (oldState === "listening" || oldState === "processing" || oldState === "responding") &&
+          engine.duckedByAssistant
+        ) {
+          if (engine.duckResumeTimer) clearTimeout(engine.duckResumeTimer);
+          engine.duckResumeTimer = setTimeout(() => {
+            engine.duckResumeTimer = null;
+            if (!engine.duckedByAssistant) return;
+            engine.duckedByAssistant = false;
+            if (engine.session && engine.audio.paused && !engine.audio.ended) {
+              engine.audio.play().catch(() => {});
+            } else {
+              _updateAbsFloatingPill();
+            }
+          }, 500);
+        }
+      }, "state_changed")
+      .catch(() => {
+        engine.assistDuckUnsub = null;
+      });
   }
 
   const proto = AudiobookshelfPlayerCard.prototype;
@@ -3763,6 +3839,7 @@ window.customCards.push({
       set(hass) {
         const eng = _getAbsEngine();
         eng.hass = hass;
+        _ensureAssistDucking(eng, hass);
         const newUserId = hass?.user?.id;
         if (eng.userId && newUserId && newUserId !== eng.userId && eng.session) {
           if (eng.isPlaying) eng.audio.pause();
