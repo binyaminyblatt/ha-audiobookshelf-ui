@@ -2863,6 +2863,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         <div class="topbar">
           <div class="brand">
             <span id="brand-trigger">Audiobookshelf</span>
+            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.18</span>
             ${this._renderUserBadge()}
             ${relockBtn}
           </div>
