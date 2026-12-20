@@ -3110,7 +3110,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const targetSrc = this._absorbAuth
         ? `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetKey)}`
         : "";
-      const players = this._getMediaPlayers();
+      const players = this._mediaPlayers();
 
       root.innerHTML = `
         ${styles}
