@@ -507,6 +507,7 @@ async def ws_me(
     {
         vol.Required("type"): f"{DOMAIN}/absorb_auth",
         vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
@@ -530,13 +531,18 @@ async def ws_absorb_auth(
         )
         return
 
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
     secret = await async_get_or_create_secret(hass)
     connection.send_result(
         msg["id"],
         {
             "username": ctx.username,
             "abs_user_id": ctx.abs_user_id,
-            "token": sign_absorb_token(secret, ctx.ha_user_id, ctx.abs_user_id),
+            "token": sign_absorb_token(
+                secret, ctx.ha_user_id, ctx.abs_user_id, unlocked=not hide_explicit
+            ),
             "abs_proxy_path": f"/api/{DOMAIN}/abs_proxy",
             "absorb_proxy_url": f"/api/{DOMAIN}/absorb/index.html",
         },
@@ -2483,7 +2489,7 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
 
-    async def _resolve_ctx(self, request: web.Request) -> UserContext | None:
+    async def _resolve_ctx(self, request: web.Request) -> tuple[UserContext, bool] | None:
         auth_hdr = request.headers.get("Authorization", "")
         token = ""
         if auth_hdr.lower().startswith("bearer "):
@@ -2496,8 +2502,100 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
         verified = verify_absorb_token(secret, token)
         if not verified:
             return None
-        uid, aid = verified
-        return resolve_user_context(self.hass, uid, aid)
+        uid, aid, unlocked = verified
+        ctx = resolve_user_context(self.hass, uid, aid)
+        if ctx is None:
+            return None
+        policy_enabled, _ = get_explicit_policy(self.hass, uid)
+        hide_explicit = policy_enabled and not unlocked
+        return ctx, hide_explicit
+
+    @staticmethod
+    def _filter_absorb_json(rel: str, data: Any) -> tuple[Any, bool]:
+        """Strip explicit items from Audiobookshelf JSON payloads when policy is active."""
+        if not isinstance(data, (dict, list)):
+            return data, False
+
+        if re.match(r"^api/items/[^/]+(/play(/[^/]+)?)?$", rel):
+            if isinstance(data, dict):
+                item_obj = data if "media" in data else None
+                if item_obj and _is_explicit_item(item_obj):
+                    return None, True
+                if "mediaMetadata" in data and bool((data.get("mediaMetadata") or {}).get("explicit")):
+                    return None, True
+            return data, False
+
+        if re.match(r"^api/libraries/[^/]+/items$", rel) and isinstance(data, dict):
+            results = data.get("results")
+            if isinstance(results, list):
+                filtered = [it for it in results if isinstance(it, dict) and not _is_explicit_item(it)]
+                removed = len(results) - len(filtered)
+                data["results"] = filtered
+                if isinstance(data.get("total"), int) and removed:
+                    data["total"] = max(0, data["total"] - removed)
+            return data, False
+
+        if re.match(r"^api/libraries/[^/]+/personalized$", rel) and isinstance(data, list):
+            out = []
+            for shelf in data:
+                if not isinstance(shelf, dict):
+                    continue
+                entities = shelf.get("entities")
+                if isinstance(entities, list) and shelf.get("type") in ("book", "podcast", "episode"):
+                    kept = [e for e in entities if isinstance(e, dict) and not _is_explicit_item(e)]
+                    if not kept:
+                        continue
+                    shelf = {**shelf, "entities": kept}
+                out.append(shelf)
+            return out, False
+
+        if re.match(r"^api/libraries/[^/]+/(series|collections)$", rel) and isinstance(data, dict):
+            results = data.get("results")
+            if isinstance(results, list):
+                kept_groups = []
+                for grp in results:
+                    if not isinstance(grp, dict):
+                        continue
+                    books = grp.get("books")
+                    if isinstance(books, list):
+                        kept_books = [b for b in books if isinstance(b, dict) and not _is_explicit_item(b)]
+                        if not kept_books:
+                            continue
+                        grp = {**grp, "books": kept_books}
+                    kept_groups.append(grp)
+                data["results"] = kept_groups
+            return data, False
+
+        if re.match(r"^api/libraries/[^/]+/search$", rel) and isinstance(data, dict):
+            for key in ("book", "podcast"):
+                lst = data.get(key)
+                if isinstance(lst, list):
+                    data[key] = [
+                        entry
+                        for entry in lst
+                        if not _is_explicit_item(
+                            (entry.get("libraryItem") or entry) if isinstance(entry, dict) else {}
+                        )
+                    ]
+            return data, False
+
+        if rel == "api/me/items-in-progress" and isinstance(data, dict):
+            items = data.get("libraryItems")
+            if isinstance(items, list):
+                data["libraryItems"] = [
+                    it for it in items if isinstance(it, dict) and not _is_explicit_item(it)
+                ]
+            return data, False
+
+        if re.match(r"^api/authors/[^/]+$", rel) and isinstance(data, dict):
+            items = data.get("libraryItems")
+            if isinstance(items, list):
+                data["libraryItems"] = [
+                    it for it in items if isinstance(it, dict) and not _is_explicit_item(it)
+                ]
+            return data, False
+
+        return data, False
 
     def _build_target_url(self, ctx: UserContext, path: str, request: web.Request) -> str:
         rel = (path or "").lstrip("/")
@@ -2552,9 +2650,10 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
         if rel == "ping":
             return web.json_response({"success": True})
 
-        ctx = await self._resolve_ctx(request)
-        if ctx is None:
+        resolved = await self._resolve_ctx(request)
+        if resolved is None:
             return web.Response(status=401, text="Unauthorized")
+        ctx, hide_explicit = resolved
 
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return await self._handle_ws(request, ctx, path)
@@ -2571,6 +2670,25 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
         async with session.request(
             request.method, target_url, headers=headers, data=body, timeout=timeout
         ) as upstream:
+            ctype = upstream.headers.get("Content-Type", "")
+            if (
+                hide_explicit
+                and upstream.status == 200
+                and request.method in ("GET", "POST")
+                and "application/json" in ctype
+            ):
+                try:
+                    payload = await upstream.json()
+                    filtered, blocked = self._filter_absorb_json(rel, payload)
+                    if blocked:
+                        return web.json_response(
+                            {"error": "Explicit content is hidden on this display."},
+                            status=403,
+                        )
+                    return web.json_response(filtered, status=200)
+                except Exception:  # noqa: BLE001
+                    pass
+
             resp_headers: dict[str, str] = {}
             has_encoding = "Content-Encoding" in upstream.headers
             allowed_hdrs = (

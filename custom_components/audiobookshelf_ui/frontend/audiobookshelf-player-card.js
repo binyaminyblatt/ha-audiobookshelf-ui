@@ -171,8 +171,8 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   async _loadAbsorbAuth() {
     if (!this._hass || !this._me?.mapped || this._absorbLoading) return;
-    const targetUser = this._me.abs_user_id || "";
-    if (this._absorbAuth && this._absorbAuthForUser === targetUser) return;
+    const targetKey = `${this._me.abs_user_id || ""}:${this._unlockToken || ""}`;
+    if (this._absorbAuth && this._absorbAuthForUser === targetKey) return;
 
     this._absorbLoading = true;
     this._absorbError = null;
@@ -181,10 +181,11 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       const auth = await this._hass.callWS({
         type: "audiobookshelf_ui/absorb_auth",
         abs_user_id: this._selectedAbsUserId,
+        unlock_token: this._unlockToken,
       });
       this._seedAbsorbLocalStorage(auth);
       this._absorbAuth = auth;
-      this._absorbAuthForUser = targetUser;
+      this._absorbAuthForUser = targetKey;
     } catch (err) {
       this._absorbError = err?.message || "Failed to initialize Absorb Web UI";
     } finally {
@@ -2947,23 +2948,29 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           </div>`
         : "";
 
+    const relockBtn =
+      this._me?.explicit_policy && !this._me?.explicit_locked
+        ? `<button class="lock-btn" id="btn-relock" title="Hide explicit content">🔓 Lock</button>`
+        : "";
+
     const uiStyle = this._resolveUiStyle();
     if (uiStyle === "absorb" && this._me?.mapped && !this._loading) {
       const targetUser = this._me.abs_user_id || "";
-      if (!this._absorbAuth || this._absorbAuthForUser !== targetUser) {
+      const targetKey = `${targetUser}:${this._unlockToken || ""}`;
+      if (!this._absorbAuth || this._absorbAuthForUser !== targetKey) {
         if (!this._absorbLoading && !this._absorbError) {
           this._loadAbsorbAuth();
         }
       } else {
         const existingIframe = root.querySelector("#absorb-frame");
-        const desiredSrc = `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetUser)}`;
-        if (existingIframe && existingIframe.getAttribute("data-src") === desiredSrc) {
+        const desiredSrc = `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetKey)}`;
+        if (existingIframe && existingIframe.getAttribute("data-src") === desiredSrc && !this._showPinModal) {
           return;
         }
       }
 
       const targetSrc = this._absorbAuth
-        ? `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetUser)}`
+        ? `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetKey)}`
         : "";
 
       root.innerHTML = `
@@ -2974,6 +2981,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
               <span id="brand-trigger">Audiobookshelf</span>
               <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;">v0.7.0 · Absorb</span>
               ${this._renderUserBadge()}
+              ${relockBtn}
             </div>
             <div class="tabs">
               <button class="tab-btn" id="btn-switch-ui" data-target-ui="classic" title="Switch to Classic UI">Classic UI</button>
@@ -2986,17 +2994,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
               ? `<iframe id="absorb-frame" data-src="${this._escape(targetSrc)}" src="${this._escape(targetSrc)}" allow="autoplay; clipboard-write" style="flex:1;width:100%;height:100%;min-height:620px;border:0;background:#111318;"></iframe>`
               : `<div class="content"><div class="empty">Starting Absorb Web UI…</div></div>`
           }
+          ${this._toast ? `<div class="toast-banner">${this._escape(this._toast)}</div>` : ""}
+          ${this._renderPinModal()}
         </div>
       `;
       this._attachListeners();
       this._renderedTab = "absorb";
       return;
     }
-
-    const relockBtn =
-      this._me?.explicit_policy && !this._me?.explicit_locked
-        ? `<button class="lock-btn" id="btn-relock" title="Hide explicit content">🔓 Lock</button>`
-        : "";
 
     const switchToAbsorbBtn = this._me?.absorb_enabled
       ? `<button class="tab-btn" id="btn-switch-ui" data-target-ui="absorb" title="Switch to Absorb Web UI">Absorb UI</button>`

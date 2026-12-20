@@ -339,24 +339,27 @@ def sign_stream_url(secret: bytes, content_path: str, uid: str, aid: str) -> str
     return f"/api/{DOMAIN}/stream?{qs}"
 
 
-def sign_absorb_token(secret: bytes, uid: str, aid: str) -> str:
+def sign_absorb_token(secret: bytes, uid: str, aid: str, unlocked: bool = False) -> str:
     """Create a short-lived HMAC token for Absorb Web's same-origin ABS proxy."""
     exp = int(time.time()) + SIGNED_URL_TTL_SECONDS
-    sig = _compute_sig(secret, "absorb", "proxy", uid, aid, exp)
-    return f"{uid}:{aid}:{exp}:{sig}"
+    flag = "1" if unlocked else "0"
+    sig = _compute_sig(secret, "absorb", f"proxy:{flag}", uid, aid, exp)
+    return f"{uid}:{aid}:{flag}:{exp}:{sig}"
 
 
-def verify_absorb_token(secret: bytes, token: str | None) -> tuple[str, str] | None:
-    """Verify an Absorb proxy token and return (ha_user_id, abs_user_id)."""
+def verify_absorb_token(secret: bytes, token: str | None) -> tuple[str, str, bool] | None:
+    """Verify an Absorb proxy token and return (ha_user_id, abs_user_id, unlocked)."""
     if not token:
         return None
-    parts = token.split(":", 3)
-    if len(parts) != 4:
+    parts = token.split(":", 4)
+    if len(parts) != 5:
         return None
-    uid, aid, exp_raw, sig = parts
-    if not verify_signed_params(secret, "absorb", "proxy", uid, aid, exp_raw, sig):
+    uid, aid, flag, exp_raw, sig = parts
+    if flag not in ("0", "1"):
         return None
-    return uid, aid
+    if not verify_signed_params(secret, "absorb", f"proxy:{flag}", uid, aid, exp_raw, sig):
+        return None
+    return uid, aid, flag == "1"
 
 
 class AbsApiError(Exception):
