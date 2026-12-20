@@ -202,6 +202,7 @@ def resolve_user_contexts(hass: HomeAssistant, ha_user_id: str | None) -> list[U
                 )
             )
 
+    contexts.sort(key=lambda c: (c.username.lower(), c.abs_user_id))
     return contexts
 
 
