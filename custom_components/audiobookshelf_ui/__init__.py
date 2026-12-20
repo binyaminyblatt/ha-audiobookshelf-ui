@@ -24,14 +24,17 @@ from .api import (
     UserContext,
     abs_request,
     async_get_or_create_secret,
+    get_absorb_config,
     get_explicit_policy,
     resolve_user_context,
     resolve_user_contexts,
     resolve_voice_user_context,
+    sign_absorb_token,
     sign_author_url,
     sign_cover_url,
     sign_stream_url,
     sign_unlock_token,
+    verify_absorb_token,
     verify_signed_params,
     verify_unlock_token,
 )
@@ -43,7 +46,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.21"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.7.0"
 _SVC_KEY = f"{DOMAIN}_svc_registered"
 _PENDING_CMD_KEY = f"{DOMAIN}_pending_cmd"
 
@@ -89,10 +92,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(AudiobookshelfCoverProxyView(hass))
         hass.http.register_view(AudiobookshelfAuthorProxyView(hass))
         hass.http.register_view(AudiobookshelfStreamProxyView(hass))
+        hass.http.register_view(AudiobookshelfAbsorbProxyView(hass))
+        hass.http.register_view(AudiobookshelfAbsProxyView(hass))
         hass.data[_VIEWS_KEY] = True
 
     if not hass.data.get(_WS_KEY):
         websocket_api.async_register_command(hass, ws_me)
+        websocket_api.async_register_command(hass, ws_absorb_auth)
         websocket_api.async_register_command(hass, ws_unlock_explicit)
         websocket_api.async_register_command(hass, ws_home)
         websocket_api.async_register_command(hass, ws_continue_listening)
@@ -442,6 +448,7 @@ async def ws_me(
             }
         )
 
+    default_ui, absorb_url = get_absorb_config(hass)
     connection.send_result(
         msg["id"],
         {
@@ -453,10 +460,48 @@ async def ws_me(
             "explicit_locked": hide_explicit,
             "explicit_policy": policy_enabled,
             "can_unlock_explicit": can_unlock,
+            "default_ui": default_ui,
+            "absorb_enabled": bool(absorb_url),
+            "absorb_proxy_url": f"/api/{DOMAIN}/absorb/index.html" if absorb_url else "",
             "available_users": [
                 {"abs_user_id": c.abs_user_id, "username": c.username} for c in contexts
             ],
             "libraries": libraries,
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/absorb_auth",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+    }
+)
+@websocket_api.async_response
+async def ws_absorb_auth(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return a short-lived signed proxy token for auto-logging into Absorb Web."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    _, absorb_url = get_absorb_config(hass)
+    if not absorb_url:
+        connection.send_error(msg["id"], "absorb_not_configured", "Absorb Web URL is not configured.")
+        return
+
+    secret = await async_get_or_create_secret(hass)
+    connection.send_result(
+        msg["id"],
+        {
+            "username": ctx.username,
+            "abs_user_id": ctx.abs_user_id,
+            "token": sign_absorb_token(secret, ctx.ha_user_id, ctx.abs_user_id),
+            "abs_proxy_path": f"/api/{DOMAIN}/abs_proxy",
+            "absorb_proxy_url": f"/api/{DOMAIN}/absorb/index.html",
         },
     )
 
@@ -2302,3 +2347,213 @@ class AudiobookshelfStreamProxyView(HomeAssistantView):
                 pass
             await stream_resp.write_eof()
             return stream_resp
+
+
+class AudiobookshelfAbsorbProxyView(HomeAssistantView):
+    """Same-origin proxy for the Absorb Web (pounat/absorb) static bundle."""
+
+    url = f"/api/{DOMAIN}/absorb/{{path:.*}}"
+    name = f"api:{DOMAIN}:absorb"
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def _handle(self, request: web.Request, path: str) -> web.StreamResponse:
+        _, absorb_url = get_absorb_config(self.hass)
+        if not absorb_url:
+            return web.Response(status=404, text="Absorb Web URL is not configured")
+
+        rel = (path or "").lstrip("/") or "index.html"
+        target_url = f"{absorb_url}/{rel}"
+        if request.query_string:
+            target_url = f"{target_url}?{request.query_string}"
+
+        session = async_get_clientsession(self.hass)
+        timeout = aiohttp.ClientTimeout(total=60)
+        async with session.request(request.method, target_url, timeout=timeout) as upstream:
+            ctype = upstream.headers.get("Content-Type", "application/octet-stream")
+            if rel == "index.html" or "text/html" in ctype:
+                text = await upstream.text()
+                base_path = f"/api/{DOMAIN}/absorb/"
+                text = re.sub(
+                    r'<base\s+href=["\'][^"\']*["\']\s*/?>',
+                    f'<base href="{base_path}">',
+                    text,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                return web.Response(
+                    text=text,
+                    status=upstream.status,
+                    content_type="text/html",
+                    headers={"Cache-Control": "no-cache"},
+                )
+
+            resp_headers: dict[str, str] = {"Content-Type": ctype}
+            for hdr in ("Content-Length", "Cache-Control", "ETag", "Last-Modified"):
+                if hdr in upstream.headers:
+                    resp_headers[hdr] = upstream.headers[hdr]
+            resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+            await resp.prepare(request)
+            if request.method != "HEAD":
+                try:
+                    async for chunk in upstream.content.iter_chunked(65536):
+                        await resp.write(chunk)
+                except (ConnectionResetError, aiohttp.ClientError):
+                    pass
+            await resp.write_eof()
+            return resp
+
+    async def get(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def head(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+
+class AudiobookshelfAbsProxyView(HomeAssistantView):
+    """Authenticated reverse proxy for Absorb Web -> Audiobookshelf (HTTP + WebSocket)."""
+
+    url = f"/api/{DOMAIN}/abs_proxy/{{path:.*}}"
+    name = f"api:{DOMAIN}:abs_proxy"
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def _resolve_ctx(self, request: web.Request) -> UserContext | None:
+        auth_hdr = request.headers.get("Authorization", "")
+        token = ""
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        if not token:
+            token = (request.query.get("token") or "").strip()
+        if not token:
+            return None
+        secret = await async_get_or_create_secret(self.hass)
+        verified = verify_absorb_token(secret, token)
+        if not verified:
+            return None
+        uid, aid = verified
+        return resolve_user_context(self.hass, uid, aid)
+
+    def _build_target_url(self, ctx: UserContext, path: str, request: web.Request) -> str:
+        rel = (path or "").lstrip("/")
+        params = [(k, ctx.api_key if k == "token" else v) for k, v in request.query.items()]
+        base = f"{ctx.base_url}/{rel}" if rel else ctx.base_url
+        if params:
+            from urllib.parse import urlencode
+            return f"{base}?{urlencode(params)}"
+        return base
+
+    async def _handle_ws(
+        self, request: web.Request, ctx: UserContext, path: str
+    ) -> web.WebSocketResponse:
+        ws_server = web.WebSocketResponse()
+        await ws_server.prepare(request)
+
+        target_url = self._build_target_url(ctx, path, request)
+        ws_url = re.sub(r"^http", "ws", target_url, count=1)
+        session = async_get_clientsession(self.hass)
+        headers = {"Authorization": f"Bearer {ctx.api_key}"}
+
+        try:
+            async with session.ws_connect(ws_url, headers=headers) as ws_client:
+                import asyncio
+
+                async def _c2s() -> None:
+                    async for msg in ws_server:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws_client.send_str(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws_client.send_bytes(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.CLOSE:
+                            await ws_client.close()
+
+                async def _s2c() -> None:
+                    async for msg in ws_client:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws_server.send_str(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws_server.send_bytes(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.CLOSE:
+                            await ws_server.close()
+
+                await asyncio.gather(_c2s(), _s2c(), return_exceptions=True)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Absorb WS proxy error: %s", err)
+            await ws_server.close()
+        return ws_server
+
+    async def _handle(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        if request.method == "OPTIONS":
+            return web.Response(
+                status=204,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range",
+                },
+            )
+
+        ctx = await self._resolve_ctx(request)
+        if ctx is None:
+            return web.Response(status=401, text="Unauthorized")
+
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            return await self._handle_ws(request, ctx, path)
+
+        target_url = self._build_target_url(ctx, path, request)
+        headers: dict[str, str] = {"Authorization": f"Bearer {ctx.api_key}"}
+        for hdr in ("Content-Type", "Range", "Accept"):
+            if hdr in request.headers:
+                headers[hdr] = request.headers[hdr]
+
+        body = await request.read() if request.method not in ("GET", "HEAD") else None
+        session = async_get_clientsession(self.hass)
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=60)
+        async with session.request(
+            request.method, target_url, headers=headers, data=body, timeout=timeout
+        ) as upstream:
+            resp_headers: dict[str, str] = {}
+            for hdr in (
+                "Content-Type",
+                "Content-Length",
+                "Content-Range",
+                "Accept-Ranges",
+                "Cache-Control",
+            ):
+                if hdr in upstream.headers:
+                    resp_headers[hdr] = upstream.headers[hdr]
+            resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+            await resp.prepare(request)
+            if request.method != "HEAD":
+                try:
+                    async for chunk in upstream.content.iter_chunked(65536):
+                        await resp.write(chunk)
+                except (ConnectionResetError, aiohttp.ClientError):
+                    pass
+            await resp.write_eof()
+            return resp
+
+    async def get(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def post(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def patch(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def put(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def delete(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def head(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def options(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)

@@ -53,6 +53,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._lastPausedAt = 0;
     this._toast = null;
     this._toastTimer = null;
+    this._absorbAuth = null;
+    this._absorbAuthForUser = null;
+    this._absorbLoading = false;
+    this._absorbError = null;
 
     // Playback state
     this._audio = new Audio();
@@ -108,6 +112,84 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       localStorage.setItem("abs_ui_playback_rate", String(rate));
     } catch {
       // Ignore
+    }
+  }
+
+  _resolveUiStyle() {
+    if (!this._me?.absorb_enabled) return "classic";
+    const cfgStyle = String(this._config?.ui_style || "").toLowerCase();
+    if (cfgStyle === "absorb" || cfgStyle === "classic") return cfgStyle;
+    try {
+      const ov = localStorage.getItem("abs_ui_style_override");
+      if (ov === "absorb" || ov === "classic") return ov;
+    } catch {
+      // Ignore
+    }
+    return this._me?.default_ui === "absorb" ? "absorb" : "classic";
+  }
+
+  _setUiStyleOverride(style) {
+    try {
+      localStorage.setItem("abs_ui_style_override", style);
+    } catch {
+      // Ignore
+    }
+    if (style === "absorb") {
+      this._absorbAuth = null;
+      this._absorbAuthForUser = null;
+      this._absorbError = null;
+    }
+    this._render();
+  }
+
+  _seedAbsorbLocalStorage(auth) {
+    try {
+      const origin = window.location.origin;
+      const serverUrl = `${origin}${auth.abs_proxy_path}`;
+      const cleanUrl = serverUrl.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+      const scopeKey = `${cleanUrl}_${auth.username}`;
+      const savedAccount = {
+        serverUrl,
+        username: auth.username,
+        token: auth.token,
+        userId: auth.abs_user_id,
+        isLegacyToken: false,
+        customHeaders: {},
+        backend: "audiobookshelf",
+      };
+      localStorage.setItem("flutter.server_url", JSON.stringify(serverUrl));
+      localStorage.setItem("flutter.token", JSON.stringify(auth.token));
+      localStorage.setItem("flutter.username", JSON.stringify(auth.username));
+      localStorage.setItem("flutter.user_id", JSON.stringify(auth.abs_user_id));
+      localStorage.setItem("flutter.server_backend", JSON.stringify("audiobookshelf"));
+      localStorage.setItem("flutter.saved_accounts", JSON.stringify(JSON.stringify([savedAccount])));
+      localStorage.setItem("flutter.active_account_scope", JSON.stringify(scopeKey));
+    } catch (err) {
+      this._absorbError = `Could not seed Absorb session: ${err?.message || err}`;
+    }
+  }
+
+  async _loadAbsorbAuth() {
+    if (!this._hass || !this._me?.mapped || this._absorbLoading) return;
+    const targetUser = this._me.abs_user_id || "";
+    if (this._absorbAuth && this._absorbAuthForUser === targetUser) return;
+
+    this._absorbLoading = true;
+    this._absorbError = null;
+    this._render();
+    try {
+      const auth = await this._hass.callWS({
+        type: "audiobookshelf_ui/absorb_auth",
+        abs_user_id: this._selectedAbsUserId,
+      });
+      this._seedAbsorbLocalStorage(auth);
+      this._absorbAuth = auth;
+      this._absorbAuthForUser = targetUser;
+    } catch (err) {
+      this._absorbError = err?.message || "Failed to initialize Absorb Web UI";
+    } finally {
+      this._absorbLoading = false;
+      this._render();
     }
   }
 
@@ -2863,10 +2945,60 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           </div>`
         : "";
 
+    const uiStyle = this._resolveUiStyle();
+    if (uiStyle === "absorb" && this._me?.mapped && !this._loading) {
+      const targetUser = this._me.abs_user_id || "";
+      if (!this._absorbAuth || this._absorbAuthForUser !== targetUser) {
+        if (!this._absorbLoading && !this._absorbError) {
+          this._loadAbsorbAuth();
+        }
+      } else {
+        const existingIframe = root.querySelector("#absorb-frame");
+        const desiredSrc = `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetUser)}`;
+        if (existingIframe && existingIframe.getAttribute("data-src") === desiredSrc) {
+          return;
+        }
+      }
+
+      const targetSrc = this._absorbAuth
+        ? `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetUser)}`
+        : "";
+
+      root.innerHTML = `
+        ${styles}
+        <div class="shell" style="height:100%;min-height:680px;">
+          <div class="topbar">
+            <div class="brand">
+              <span id="brand-trigger">Audiobookshelf</span>
+              <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;">v0.7.0 · Absorb</span>
+              ${this._renderUserBadge()}
+            </div>
+            <div class="tabs">
+              <button class="tab-btn" id="btn-switch-ui" data-target-ui="classic" title="Switch to Classic UI">Classic UI</button>
+            </div>
+          </div>
+          ${
+            this._absorbError
+              ? `<div class="content"><div class="err-box">${this._escape(this._absorbError)}</div></div>`
+              : this._absorbAuth
+              ? `<iframe id="absorb-frame" data-src="${this._escape(targetSrc)}" src="${this._escape(targetSrc)}" allow="autoplay; clipboard-write" style="flex:1;width:100%;height:100%;min-height:620px;border:0;background:#111318;"></iframe>`
+              : `<div class="content"><div class="empty">Starting Absorb Web UI…</div></div>`
+          }
+        </div>
+      `;
+      this._attachListeners();
+      this._renderedTab = "absorb";
+      return;
+    }
+
     const relockBtn =
       this._me?.explicit_policy && !this._me?.explicit_locked
         ? `<button class="lock-btn" id="btn-relock" title="Hide explicit content">🔓 Lock</button>`
         : "";
+
+    const switchToAbsorbBtn = this._me?.absorb_enabled
+      ? `<button class="tab-btn" id="btn-switch-ui" data-target-ui="absorb" title="Switch to Absorb Web UI">Absorb UI</button>`
+      : "";
 
     root.innerHTML = `
       ${styles}
@@ -2874,7 +3006,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         <div class="topbar">
           <div class="brand">
             <span id="brand-trigger">Audiobookshelf</span>
-            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.21</span>
+            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.7.0</span>
             ${this._renderUserBadge()}
             ${relockBtn}
           </div>
@@ -2882,6 +3014,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
             <button class="tab-btn ${this._tab === "home" ? "active" : ""}" data-tab="home">Home</button>
             <button class="tab-btn ${this._tab === "library" || this._tab === "episodes" ? "active" : ""}" data-tab="library">Libraries</button>
             ${this._session ? `<button class="tab-btn ${this._tab === "player" ? "active" : ""}" data-tab="player">Playing</button>` : ""}
+            ${switchToAbsorbBtn}
           </div>
         </div>
         <div class="content">
@@ -2981,6 +3114,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     root.querySelector("#brand-trigger")?.addEventListener("click", () => this._handleSecretTap());
     root.querySelector("#user-pill")?.addEventListener("click", () => this._handleSecretTap());
     root.querySelector("#btn-relock")?.addEventListener("click", () => this._relockExplicit());
+    root.querySelector("#btn-switch-ui")?.addEventListener("click", (e) => {
+      const target = e.currentTarget?.getAttribute("data-target-ui") || "classic";
+      this._setUiStyleOverride(target);
+    });
     root.querySelector("#btn-refresh-home")?.addEventListener("click", () => {
       this._loadHomeData();
       this._showToast("Syncing latest progress…");

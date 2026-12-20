@@ -15,9 +15,11 @@ from homeassistant.config_entries import (
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 
-from .api import async_fetch_abs_users
+from .api import async_create_abs_api_key, async_fetch_abs_users
 from .const import (
     ABS_PLUS_DOMAIN,
+    CONF_ABSORB_URL,
+    CONF_DEFAULT_UI,
     CONF_EXPLICIT_PIN,
     CONF_HIDE_EXPLICIT_USERS,
     CONF_LINKED_USERS,
@@ -54,7 +56,7 @@ class AudiobookshelfUIConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
-    """Manage many-to-many user mappings, legacy tokens, and public display settings."""
+    """Manage many-to-many user mappings, Absorb Web UI, and public display settings."""
 
     async def _get_ha_users(self) -> dict[str, str]:
         return {
@@ -82,7 +84,7 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
     ) -> ConfigFlowResult:
         """Show options menu."""
         mappings = list(self.config_entry.options.get(CONF_MAPPINGS) or [])
-        menu_options = ["add_mapping", "public_displays"]
+        menu_options = ["add_mapping", "public_displays", "absorb_ui"]
         if mappings:
             menu_options.insert(1, "remove_mapping")
         return self.async_show_menu(
@@ -116,6 +118,31 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
         )
         return self.async_show_form(step_id="public_displays", data_schema=schema)
 
+    async def async_step_absorb_ui(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Configure the optional Absorb Web UI (pounat/absorb) integration."""
+        opts = self._preserved_options()
+        current_default = str(opts.get(CONF_DEFAULT_UI) or "classic")
+        if current_default not in ("classic", "absorb"):
+            current_default = "classic"
+        current_url = str(opts.get(CONF_ABSORB_URL) or "")
+
+        if user_input is not None:
+            opts[CONF_DEFAULT_UI] = str(user_input.get(CONF_DEFAULT_UI) or "classic")
+            opts[CONF_ABSORB_URL] = str(user_input.get(CONF_ABSORB_URL) or "").strip().rstrip("/")
+            return self.async_create_entry(data=opts)
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_DEFAULT_UI, default=current_default): vol.In(
+                    {"classic": "Classic UI (built-in)", "absorb": "Absorb Web UI"}
+                ),
+                vol.Optional(CONF_ABSORB_URL, default=current_url): str,
+            }
+        )
+        return self.async_show_form(step_id="absorb_ui", data_schema=schema)
+
     async def async_step_add_mapping(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -136,10 +163,8 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
             utype = uinfo["type"]
             if uid in plus_users:
                 abs_choices[uid] = f"{uname} ({utype} — Audiobookshelf Plus key)"
-            elif uinfo.get("token"):
-                abs_choices[uid] = f"{uname} ({utype} — legacy token)"
             else:
-                abs_choices[uid] = f"{uname} ({utype} — no token returned, paste key below)"
+                abs_choices[uid] = f"{uname} ({utype} — auto-create API key)"
 
         for uid, uname in plus_users.items():
             if uid not in seen_ids:
@@ -163,9 +188,6 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
                 }
                 if abs_user in plus_users:
                     rule["label"] = plus_users[abs_user]
-                elif abs_user in abs_users and abs_users[abs_user].get("token"):
-                    rule["label"] = abs_users[abs_user]["username"]
-                    rule["api_key"] = abs_users[abs_user]["token"]
                 elif manual_api_key:
                     rule["label"] = (
                         abs_users.get(abs_user, {}).get("username")
@@ -174,7 +196,15 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
                     )
                     rule["api_key"] = manual_api_key
                 else:
-                    errors["base"] = "no_token_for_user"
+                    label = abs_users.get(abs_user, {}).get("username") or abs_user
+                    minted_key = await async_create_abs_api_key(
+                        self.hass, abs_user, f"Home Assistant UI ({label})"
+                    )
+                    if minted_key:
+                        rule["label"] = label
+                        rule["api_key"] = minted_key
+                    else:
+                        errors["base"] = "api_key_create_failed"
 
                 if not errors:
                     mappings.append(rule)
