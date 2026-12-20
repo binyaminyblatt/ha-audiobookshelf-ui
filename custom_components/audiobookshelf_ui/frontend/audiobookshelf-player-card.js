@@ -53,6 +53,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._lastPausedAt = 0;
     this._toast = null;
     this._toastTimer = null;
+    this._absorbAuth = null;
+    this._absorbAuthForUser = null;
+    this._absorbLoading = false;
+    this._absorbError = null;
 
     // Playback state
     this._audio = new Audio();
@@ -108,6 +112,186 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       localStorage.setItem("abs_ui_playback_rate", String(rate));
     } catch {
       // Ignore
+    }
+  }
+
+  _resolveUiStyle() {
+    if (!this._me?.absorb_enabled) return "classic";
+    const cfgStyle = String(this._config?.ui_style || "").toLowerCase();
+    if (cfgStyle === "absorb" || cfgStyle === "classic") return cfgStyle;
+    try {
+      const ov = localStorage.getItem("abs_ui_style_override");
+      if (ov === "absorb" || ov === "classic") return ov;
+    } catch {
+      // Ignore
+    }
+    return this._me?.default_ui === "absorb" ? "absorb" : "classic";
+  }
+
+  _setUiStyleOverride(style) {
+    try {
+      localStorage.setItem("abs_ui_style_override", style);
+    } catch {
+      // Ignore
+    }
+    if (style === "absorb") {
+      this._absorbAuth = null;
+      this._absorbAuthForUser = null;
+      this._absorbError = null;
+    } else {
+      this._hideAbsorbIframe();
+    }
+    this._render();
+  }
+
+  _ensureAbsorbBridgeListener() {
+    if (window.__haAbsorbParentListener) return;
+    window.__haAbsorbParentListener = true;
+    window.addEventListener("message", async (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+      const eng = window.__absUiEngine;
+      if (msg.type === "ha_absorb_state") {
+        if (eng) {
+          eng.absorbPlaying = Boolean(msg.playing);
+          if (msg.title) eng.absorbTitle = msg.title;
+        }
+        if (typeof window._haUpdateAbsPill === "function") {
+          window._haUpdateAbsPill();
+        }
+      } else if (msg.type === "ha_absorb_bookmark" && msg.itemId) {
+        const card = eng?.activeCard;
+        const hass = card?._hass || eng?.hass || document.querySelector("home-assistant")?.hass;
+        if (!hass) return;
+        try {
+          await hass.callWS({
+            type: "audiobookshelf_ui/create_bookmark",
+            abs_user_id: card?._selectedAbsUserId || eng?.selectedAbsUserId || null,
+            item_id: msg.itemId,
+            time: Number(msg.time) || 0,
+            title: msg.title || "Bookmark",
+          });
+          card?._showToast?.("Bookmark saved");
+        } catch {
+          // Ignore
+        }
+      }
+    });
+  }
+
+  _mountAbsorbIframe(targetSrc) {
+    this._ensureAbsorbBridgeListener();
+    let host = document.getElementById("abs-ui-absorb-host");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "abs-ui-absorb-host";
+      host.style.cssText =
+        "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;z-index:2;visibility:hidden;pointer-events:none;background:#111318;";
+      document.body.appendChild(host);
+    }
+    let frame = host.querySelector("#absorb-frame");
+    if (!frame) {
+      frame = document.createElement("iframe");
+      frame.id = "absorb-frame";
+      frame.setAttribute("allow", "autoplay; clipboard-write");
+      frame.style.cssText = "width:100%;height:100%;border:0;display:block;background:#111318;";
+      host.appendChild(frame);
+    }
+    if (window.__absUiEngine) {
+      window.__absUiEngine.absorbFrame = frame;
+    }
+    if (targetSrc && frame.getAttribute("data-src") !== targetSrc) {
+      frame.setAttribute("data-src", targetSrc);
+      frame.src = targetSrc;
+    }
+    this._syncAbsorbSlotRect();
+  }
+
+  _syncAbsorbSlotRect() {
+    const host = document.getElementById("abs-ui-absorb-host");
+    const slot = this.shadowRoot?.querySelector("#absorb-slot");
+    if (!host) return;
+    if (!slot || !this.isConnected || this._showPinModal || this._resolveUiStyle() !== "absorb") {
+      host.style.left = "-9999px";
+      host.style.top = "-9999px";
+      host.style.width = "1px";
+      host.style.height = "1px";
+      host.style.visibility = "hidden";
+      host.style.pointerEvents = "none";
+      return;
+    }
+    const rect = slot.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    host.style.left = `${Math.round(rect.left)}px`;
+    host.style.top = `${Math.round(rect.top)}px`;
+    host.style.width = `${Math.round(rect.width)}px`;
+    host.style.height = `${Math.round(rect.height)}px`;
+    host.style.visibility = "visible";
+    host.style.pointerEvents = "auto";
+  }
+
+  _hideAbsorbIframe() {
+    const host = document.getElementById("abs-ui-absorb-host");
+    if (!host) return;
+    host.style.left = "-9999px";
+    host.style.top = "-9999px";
+    host.style.width = "1px";
+    host.style.height = "1px";
+    host.style.visibility = "hidden";
+    host.style.pointerEvents = "none";
+  }
+
+  _seedAbsorbLocalStorage(auth) {
+    try {
+      const origin = window.location.origin;
+      const serverUrl = `${origin}${auth.abs_proxy_path}`;
+      const cleanUrl = serverUrl.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+      const scopeKey = `${cleanUrl}_${auth.username}`;
+      const savedAccount = {
+        serverUrl,
+        username: auth.username,
+        token: auth.token,
+        userId: auth.abs_user_id,
+        isLegacyToken: false,
+        customHeaders: {},
+        backend: "audiobookshelf",
+      };
+      localStorage.setItem("flutter.server_url", JSON.stringify(serverUrl));
+      localStorage.setItem("flutter.token", JSON.stringify(auth.token));
+      localStorage.setItem("flutter.username", JSON.stringify(auth.username));
+      localStorage.setItem("flutter.user_id", JSON.stringify(auth.abs_user_id));
+      localStorage.setItem("flutter.server_backend", JSON.stringify("audiobookshelf"));
+      localStorage.setItem("flutter.saved_accounts", JSON.stringify(JSON.stringify([savedAccount])));
+      localStorage.setItem("flutter.active_account_scope", JSON.stringify(scopeKey));
+      document.cookie = `abs_ui_proxy=${encodeURIComponent(auth.token)}; path=${auth.abs_proxy_path}; SameSite=Lax`;
+    } catch (err) {
+      this._absorbError = `Could not seed Absorb session: ${err?.message || err}`;
+    }
+  }
+
+  async _loadAbsorbAuth() {
+    if (!this._hass || !this._me?.mapped || this._absorbLoading) return;
+    const targetKey = `${this._me.abs_user_id || ""}:${this._unlockToken || ""}`;
+    if (this._absorbAuth && this._absorbAuthForUser === targetKey) return;
+
+    this._absorbLoading = true;
+    this._absorbError = null;
+    this._render();
+    try {
+      const auth = await this._hass.callWS({
+        type: "audiobookshelf_ui/absorb_auth",
+        abs_user_id: this._selectedAbsUserId,
+        unlock_token: this._unlockToken,
+      });
+      this._seedAbsorbLocalStorage(auth);
+      this._absorbAuth = auth;
+      this._absorbAuthForUser = targetKey;
+    } catch (err) {
+      this._absorbError = err?.message || "Failed to initialize Absorb Web UI";
+    } finally {
+      this._absorbLoading = false;
+      this._render();
     }
   }
 
@@ -176,6 +360,13 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       this._libObserver.disconnect();
       this._libObserver = null;
     }
+    if (this._absorbObserver) {
+      this._absorbObserver.disconnect();
+      this._absorbObserver = null;
+    }
+    if (typeof this._hideAbsorbIframe === "function") {
+      this._hideAbsorbIframe();
+    }
     if (this._cmdUnsub) {
       Promise.resolve(this._cmdUnsub).then((unsub) => {
         if (typeof unsub === "function") unsub();
@@ -212,6 +403,13 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   async _applyVoiceCommand(cmd) {
     if (!cmd || !this._me?.mapped) return;
+    if (cmd.action === "player_control") {
+      this._handleVoicePlayerControl(cmd.command, cmd.value);
+      return;
+    }
+    if (this._resolveUiStyle() === "absorb") {
+      this._setUiStyleOverride("classic");
+    }
     if (cmd.action === "play" && cmd.item_id) {
       await this._startPlayback(cmd.item_id, cmd.episode_id || null);
     } else if (cmd.action === "open_author") {
@@ -238,6 +436,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   }
 
   _handleVoicePlayerControl(command, value) {
+    if (this._resolveUiStyle() === "absorb") {
+      const frame = window.__absUiEngine?.absorbFrame || document.getElementById("absorb-frame");
+      frame?.contentWindow?.postMessage(
+        { type: "ha_absorb_control", command, value },
+        window.location.origin
+      );
+      return;
+    }
     if (!this._session) return;
     switch (command) {
       case "play":
@@ -644,11 +850,13 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       } else if (!me.libraries?.length) {
         this._selectedLibraryId = null;
       }
-      await this._loadHomeData();
-      if (this._selectedLibraryId) {
-        this._loadLibraryItems(0);
-      } else {
-        this._libraryItems = [];
+      if (this._resolveUiStyle() !== "absorb") {
+        await this._loadHomeData();
+        if (this._selectedLibraryId) {
+          this._loadLibraryItems(0);
+        } else {
+          this._libraryItems = [];
+        }
       }
       try {
         const pending = await this._hass.callWS({ type: "audiobookshelf_ui/consume_command" });
@@ -1292,13 +1500,22 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   async _handoffToSpeaker() {
     if (!this._hass || !this._handoffEntity) return;
     try {
-      await this._syncProgress();
-      if (this._isPlaying) this._audio.pause();
+      if (this._resolveUiStyle() === "absorb") {
+        const frame = window.__absUiEngine?.absorbFrame || document.getElementById("absorb-frame");
+        frame?.contentWindow?.postMessage(
+          { type: "ha_absorb_control", command: "pause" },
+          window.location.origin
+        );
+      } else {
+        await this._syncProgress();
+        if (this._isPlaying) this._audio.pause();
+      }
       await this._hass.callService("audiobookshelf_plus", "continue_listening", {
         entity_id: this._handoffEntity,
         user: this._me?.abs_username,
         seek: true,
       });
+      this._showToast("Sent to speaker");
     } catch (err) {
       this._error = err?.message || "Speaker handoff failed.";
       this._render();
@@ -2868,13 +3085,98 @@ class AudiobookshelfPlayerCard extends HTMLElement {
         ? `<button class="lock-btn" id="btn-relock" title="Hide explicit content">🔓 Lock</button>`
         : "";
 
+    const uiStyle = this._resolveUiStyle();
+    if (uiStyle === "absorb" && this._me?.mapped && !this._loading) {
+      const targetUser = this._me.abs_user_id || "";
+      const targetKey = `${targetUser}:${this._unlockToken || ""}`;
+      if (!this._absorbAuth || this._absorbAuthForUser !== targetKey) {
+        if (!this._absorbLoading && !this._absorbError) {
+          this._loadAbsorbAuth();
+        }
+      } else {
+        const existingSlot = root.querySelector("#absorb-slot");
+        const existingFrame = document.getElementById("absorb-frame");
+        const desiredSrc = `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetKey)}`;
+        if (
+          existingSlot &&
+          existingFrame &&
+          existingFrame.getAttribute("data-src") === desiredSrc &&
+          !this._showPinModal
+        ) {
+          this._mountAbsorbIframe(desiredSrc);
+          return;
+        }
+      }
+
+      const targetSrc = this._absorbAuth
+        ? `${this._absorbAuth.absorb_proxy_url}?u=${encodeURIComponent(targetKey)}`
+        : "";
+      const players = this._mediaPlayers();
+
+      root.innerHTML = `
+        ${styles}
+        <div class="shell" style="height:100%;min-height:680px;">
+          <div class="topbar">
+            <div class="brand">
+              <span id="brand-trigger">Audiobookshelf</span>
+              <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;">v0.7.0 · Absorb (Beta)</span>
+              ${this._renderUserBadge()}
+              ${relockBtn}
+            </div>
+            <div class="tabs" style="align-items:center;flex-wrap:wrap;">
+              ${
+                players.length
+                  ? `<div style="display:flex;align-items:center;gap:6px;">
+                      <select id="handoff-select" style="font-size:12px;padding:4px 8px;border-radius:8px;background:rgba(255,255,255,0.08);color:#f4f5f7;border:1px solid rgba(255,255,255,0.16);max-width:160px;">
+                        <option value="">Hand off…</option>
+                        ${players.map((p) => `<option value="${this._escape(p.id)}" ${p.id === this._handoffEntity ? "selected" : ""}>${this._escape(p.name)}</option>`).join("")}
+                      </select>
+                      <button class="tab-btn" id="handoff-btn" style="padding:5px 10px;font-size:12px;">Send</button>
+                    </div>`
+                  : ""
+              }
+              <button class="tab-btn" id="btn-switch-ui" data-target-ui="classic" title="Switch to Classic UI">Classic UI</button>
+            </div>
+          </div>
+          ${
+            this._absorbError
+              ? `<div class="content"><div class="err-box">${this._escape(this._absorbError)}</div></div>`
+              : this._absorbAuth
+              ? `<div id="absorb-slot" style="flex:1;width:100%;height:100%;min-height:620px;background:#111318;"></div>`
+              : `<div class="content"><div class="empty">Starting Absorb Web UI…</div></div>`
+          }
+          ${this._toast ? `<div class="toast-banner">${this._escape(this._toast)}</div>` : ""}
+          ${this._renderPinModal()}
+        </div>
+      `;
+      this._attachListeners();
+      this._renderedTab = "absorb";
+      if (this._absorbAuth && !this._absorbError) {
+        this._mountAbsorbIframe(targetSrc);
+        const slotEl = root.querySelector("#absorb-slot");
+        if (slotEl && typeof ResizeObserver !== "undefined") {
+          if (this._absorbObserver) this._absorbObserver.disconnect();
+          this._absorbObserver = new ResizeObserver(() => this._syncAbsorbSlotRect());
+          this._absorbObserver.observe(slotEl);
+        }
+      } else {
+        this._hideAbsorbIframe();
+      }
+      return;
+    }
+    this._hideAbsorbIframe();
+
+    const switchToAbsorbBtn = this._me?.absorb_enabled
+      ? `<button class="tab-btn" id="btn-switch-ui" data-target-ui="absorb" title="Switch to Absorb Web UI (Beta)">Absorb (Beta)</button>`
+      : "";
+
     root.innerHTML = `
       ${styles}
       <div class="shell">
         <div class="topbar">
           <div class="brand">
             <span id="brand-trigger">Audiobookshelf</span>
-            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.6.21</span>
+            <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;letter-spacing:0;" title="Card version / persistent audio">v0.7.0</span>
             ${this._renderUserBadge()}
             ${relockBtn}
           </div>
@@ -2882,6 +3184,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
             <button class="tab-btn ${this._tab === "home" ? "active" : ""}" data-tab="home">Home</button>
             <button class="tab-btn ${this._tab === "library" || this._tab === "episodes" ? "active" : ""}" data-tab="library">Libraries</button>
             ${this._session ? `<button class="tab-btn ${this._tab === "player" ? "active" : ""}" data-tab="player">Playing</button>` : ""}
+            ${switchToAbsorbBtn}
           </div>
         </div>
         <div class="content">
@@ -2981,6 +3284,10 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     root.querySelector("#brand-trigger")?.addEventListener("click", () => this._handleSecretTap());
     root.querySelector("#user-pill")?.addEventListener("click", () => this._handleSecretTap());
     root.querySelector("#btn-relock")?.addEventListener("click", () => this._relockExplicit());
+    root.querySelector("#btn-switch-ui")?.addEventListener("click", (e) => {
+      const target = e.currentTarget?.getAttribute("data-target-ui") || "classic";
+      this._setUiStyleOverride(target);
+    });
     root.querySelector("#btn-refresh-home")?.addEventListener("click", () => {
       this._loadHomeData();
       this._showToast("Syncing latest progress…");
@@ -3066,6 +3373,13 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     if (this._libObserver) {
       this._libObserver.disconnect();
       this._libObserver = null;
+    }
+    if (this._absorbObserver) {
+      this._absorbObserver.disconnect();
+      this._absorbObserver = null;
+    }
+    if (typeof this._hideAbsorbIframe === "function") {
+      this._hideAbsorbIframe();
     }
     const sentinel = root.querySelector("#lib-sentinel");
     if (sentinel && typeof IntersectionObserver !== "undefined") {
@@ -3489,11 +3803,13 @@ window.customCards.push({
     const audioActive = Boolean(
       engine.isPlaying ||
       engine.duckedByAssistant ||
+      engine.absorbPlaying ||
       (engine.audio && !engine.audio.paused && !engine.audio.ended)
     );
     const show = Boolean(
-      engine.session && audioActive && !cardConnected && !onAudiobooksRoute
+      ((engine.session && audioActive) || engine.absorbPlaying) && !cardConnected && !onAudiobooksRoute
     );
+    window._haUpdateAbsPill = _updateAbsFloatingPill;
 
     let pill = document.getElementById("abs-ui-floating-player");
     if (!show) {
@@ -3583,7 +3899,9 @@ window.customCards.push({
 
     const titleEl = pill.querySelector(".abs-fp-title");
     if (titleEl) {
-      titleEl.textContent = engine.session?.title || "Playing";
+      titleEl.textContent = engine.absorbPlaying
+        ? engine.absorbTitle || "Absorb Playing"
+        : engine.session?.title || "Playing";
     }
     pill.style.display = "inline-flex";
   }
@@ -3812,11 +4130,21 @@ window.customCards.push({
               engine.duckPauseInProgress = false;
             }
           }
+          const absorbWin = (engine.absorbFrame || document.getElementById("absorb-frame"))?.contentWindow;
+          if (absorbWin) {
+            absorbWin.postMessage({ type: "ha_absorb_duck", ducked: true }, window.location.origin);
+          }
         } else if (
           newState === "idle" &&
-          (oldState === "listening" || oldState === "processing" || oldState === "responding") &&
-          engine.duckedByAssistant
+          (oldState === "listening" || oldState === "processing" || oldState === "responding")
         ) {
+          const absorbWin = (engine.absorbFrame || document.getElementById("absorb-frame"))?.contentWindow;
+          if (absorbWin) {
+            setTimeout(() => {
+              absorbWin.postMessage({ type: "ha_absorb_duck", ducked: false }, window.location.origin);
+            }, 500);
+          }
+          if (!engine.duckedByAssistant) return;
           if (engine.duckResumeTimer) clearTimeout(engine.duckResumeTimer);
           engine.duckResumeTimer = setTimeout(() => {
             engine.duckResumeTimer = null;
@@ -3938,6 +4266,13 @@ window.customCards.push({
     if (this._libObserver) {
       this._libObserver.disconnect();
       this._libObserver = null;
+    }
+    if (this._absorbObserver) {
+      this._absorbObserver.disconnect();
+      this._absorbObserver = null;
+    }
+    if (typeof this._hideAbsorbIframe === "function") {
+      this._hideAbsorbIframe();
     }
     if (this._cmdUnsub) {
       Promise.resolve(this._cmdUnsub)

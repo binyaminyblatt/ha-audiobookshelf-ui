@@ -24,14 +24,17 @@ from .api import (
     UserContext,
     abs_request,
     async_get_or_create_secret,
+    get_absorb_config,
     get_explicit_policy,
     resolve_user_context,
     resolve_user_contexts,
     resolve_voice_user_context,
+    sign_absorb_token,
     sign_author_url,
     sign_cover_url,
     sign_stream_url,
     sign_unlock_token,
+    verify_absorb_token,
     verify_signed_params,
     verify_unlock_token,
 )
@@ -43,7 +46,7 @@ _VIEWS_KEY = f"{DOMAIN}_views_registered"
 _WS_KEY = f"{DOMAIN}_ws_registered"
 _STATIC_KEY = f"{DOMAIN}_static_registered"
 _CARD_URL_BASE = "/audiobookshelf_ui_static/audiobookshelf-player-card.js"
-_CARD_URL = f"{_CARD_URL_BASE}?v=0.6.21"
+_CARD_URL = f"{_CARD_URL_BASE}?v=0.7.0"
 _SVC_KEY = f"{DOMAIN}_svc_registered"
 _PENDING_CMD_KEY = f"{DOMAIN}_pending_cmd"
 
@@ -72,9 +75,39 @@ async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
         _LOGGER.debug("Could not auto-register Lovelace resource: %s", err)
 
 
+async def _ensure_absorb_web_bundle(hass: HomeAssistant) -> None:
+    """Download and extract the static Absorb Web bundle if not yet present."""
+    absorb_dir = Path(__file__).parent / "frontend" / "absorb"
+    if (absorb_dir / "index.html").is_file():
+        return
+    url = "https://github.com/pounat/absorb/releases/download/v1.15.1-319/absorb-web.zip"
+    try:
+        session = async_get_clientsession(hass)
+        timeout = aiohttp.ClientTimeout(total=180)
+        async with session.get(url, timeout=timeout) as resp:
+            if resp.status >= 400:
+                _LOGGER.warning("Could not download Absorb Web bundle (%s): HTTP %s", url, resp.status)
+                return
+            data = await resp.read()
+
+        def _extract() -> None:
+            import io
+            import zipfile
+
+            absorb_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                zf.extractall(absorb_dir)
+
+        await hass.async_add_executor_job(_extract)
+        _LOGGER.info("Installed static Absorb Web bundle to %s", absorb_dir)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Failed to install Absorb Web bundle: %s", err)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Audiobookshelf UI from a config entry."""
     await async_get_or_create_secret(hass)
+    hass.async_create_task(_ensure_absorb_web_bundle(hass))
 
     if not hass.data.get(_STATIC_KEY):
         frontend_dir = Path(__file__).parent / "frontend"
@@ -89,10 +122,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(AudiobookshelfCoverProxyView(hass))
         hass.http.register_view(AudiobookshelfAuthorProxyView(hass))
         hass.http.register_view(AudiobookshelfStreamProxyView(hass))
+        hass.http.register_view(AudiobookshelfAbsorbProxyView(hass))
+        hass.http.register_view(AudiobookshelfAbsProxyView(hass))
         hass.data[_VIEWS_KEY] = True
 
     if not hass.data.get(_WS_KEY):
         websocket_api.async_register_command(hass, ws_me)
+        websocket_api.async_register_command(hass, ws_absorb_auth)
         websocket_api.async_register_command(hass, ws_unlock_explicit)
         websocket_api.async_register_command(hass, ws_home)
         websocket_api.async_register_command(hass, ws_continue_listening)
@@ -442,6 +478,9 @@ async def ws_me(
             }
         )
 
+    default_ui, absorb_url = get_absorb_config(hass)
+    local_absorb = (Path(__file__).parent / "frontend" / "absorb" / "index.html").is_file()
+    absorb_enabled = bool(absorb_url) or local_absorb
     connection.send_result(
         msg["id"],
         {
@@ -453,10 +492,59 @@ async def ws_me(
             "explicit_locked": hide_explicit,
             "explicit_policy": policy_enabled,
             "can_unlock_explicit": can_unlock,
+            "default_ui": default_ui,
+            "absorb_enabled": absorb_enabled,
+            "absorb_proxy_url": f"/api/{DOMAIN}/absorb/index.html" if absorb_enabled else "",
             "available_users": [
                 {"abs_user_id": c.abs_user_id, "username": c.username} for c in contexts
             ],
             "libraries": libraries,
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/absorb_auth",
+        vol.Optional("abs_user_id"): vol.Any(str, None),
+        vol.Optional("unlock_token"): vol.Any(str, None),
+    }
+)
+@websocket_api.async_response
+async def ws_absorb_auth(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return a short-lived signed proxy token for auto-logging into Absorb Web."""
+    ctx = _require_context(hass, connection, msg["id"], msg.get("abs_user_id"))
+    if ctx is None:
+        return
+
+    _, absorb_url = get_absorb_config(hass)
+    local_absorb = (Path(__file__).parent / "frontend" / "absorb" / "index.html").is_file()
+    if not absorb_url and not local_absorb:
+        connection.send_error(
+            msg["id"],
+            "absorb_not_configured",
+            "Absorb Web bundle is not installed and no external Absorb URL is configured.",
+        )
+        return
+
+    hide_explicit, _, _ = await _should_filter_explicit(
+        hass, ctx.ha_user_id, msg.get("unlock_token")
+    )
+    secret = await async_get_or_create_secret(hass)
+    connection.send_result(
+        msg["id"],
+        {
+            "username": ctx.username,
+            "abs_user_id": ctx.abs_user_id,
+            "token": sign_absorb_token(
+                secret, ctx.ha_user_id, ctx.abs_user_id, unlocked=not hide_explicit
+            ),
+            "abs_proxy_path": f"/api/{DOMAIN}/abs_proxy",
+            "absorb_proxy_url": f"/api/{DOMAIN}/absorb/index.html",
         },
     )
 
@@ -2302,3 +2390,547 @@ class AudiobookshelfStreamProxyView(HomeAssistantView):
                 pass
             await stream_resp.write_eof()
             return stream_resp
+
+
+class AudiobookshelfAbsorbProxyView(HomeAssistantView):
+    """Same-origin proxy for the Absorb Web (pounat/absorb) static bundle."""
+
+    url = f"/api/{DOMAIN}/absorb/{{path:.*}}"
+    name = f"api:{DOMAIN}:absorb"
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    @staticmethod
+    def _inject_bridge(html: str, base_path: str) -> str:
+        html = re.sub(
+            r'<base\s+href=["\'][^"\']*["\']\s*/?>',
+            f'<base href="{base_path}">',
+            html,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        bridge = """<script>
+(function(){
+  if (window.__haAbsorbBridgeInstalled) return;
+  window.__haAbsorbBridgeInstalled = true;
+  var audios = new Set();
+  var duckPaused = [];
+  var activeMeta = { itemId: "", title: "", chapters: [], duration: 0 };
+  var sleepTimerId = null;
+  var sleepEndChapter = false;
+
+  function notifyState(a) {
+    try {
+      window.parent.postMessage({
+        type: "ha_absorb_state",
+        playing: Boolean(a && !a.paused && !a.ended),
+        title: activeMeta.title || "",
+        itemId: activeMeta.itemId || "",
+        currentTime: a ? a.currentTime : 0
+      }, window.location.origin);
+    } catch (e) {}
+  }
+
+  function track(el) {
+    if (el && el.tagName === "AUDIO" && !audios.has(el)) {
+      audios.add(el);
+      el.addEventListener("play", function() { notifyState(el); });
+      el.addEventListener("pause", function() { notifyState(el); });
+      el.addEventListener("ended", function() { notifyState(el); });
+      el.addEventListener("timeupdate", function() {
+        if (sleepEndChapter && activeMeta.chapters.length) {
+          var t = el.currentTime;
+          for (var i = 0; i < activeMeta.chapters.length; i++) {
+            var ch = activeMeta.chapters[i];
+            if (t >= ch.start && t < ch.end && (ch.end - t) <= 0.4) {
+              sleepEndChapter = false;
+              el.pause();
+              break;
+            }
+          }
+        }
+      });
+    }
+    return el;
+  }
+
+  var origCreate = document.createElement.bind(document);
+  document.createElement = function(tag, opts) {
+    return track(origCreate(tag, opts));
+  };
+  var origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function() {
+    track(this);
+    return origPlay.apply(this, arguments);
+  };
+
+  if (window.fetch) {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      var url = typeof input === "string" ? input : (input && input.url) || "";
+      return origFetch(input, init).then(function(resp) {
+        if (url.indexOf("/api/items/") !== -1 && url.indexOf("/play") !== -1 && resp.ok) {
+          resp.clone().json().then(function(data) {
+            if (data && typeof data === "object") {
+              activeMeta = {
+                itemId: data.libraryItemId || "",
+                title: data.displayTitle || (data.mediaMetadata && data.mediaMetadata.title) || "",
+                chapters: Array.isArray(data.chapters) ? data.chapters : [],
+                duration: Number(data.duration) || 0
+              };
+              notifyState(activeAudio());
+            }
+          }).catch(function(){});
+        }
+        return resp;
+      });
+    };
+  }
+
+  function activeAudio() {
+    var list = Array.from(audios).concat(Array.from(document.querySelectorAll("audio")));
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i].paused && !list[i].ended) return list[i];
+    }
+    return list[list.length - 1] || null;
+  }
+
+  function clearSleep() {
+    if (sleepTimerId) { clearTimeout(sleepTimerId); sleepTimerId = null; }
+    sleepEndChapter = false;
+  }
+
+  window.addEventListener("message", function(ev) {
+    if (ev.origin !== window.location.origin) return;
+    var msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "ha_absorb_duck") {
+      var list = Array.from(audios).concat(Array.from(document.querySelectorAll("audio")));
+      if (msg.ducked) {
+        duckPaused = [];
+        list.forEach(function(a) {
+          if (!a.paused && !a.ended) {
+            duckPaused.push(a);
+            a.pause();
+          }
+        });
+      } else {
+        duckPaused.forEach(function(a) {
+          if (a.paused && !a.ended) a.play().catch(function(){});
+        });
+        duckPaused = [];
+      }
+      return;
+    }
+    if (msg.type === "ha_absorb_control") {
+      var a = activeAudio();
+      var cmd = msg.command;
+      var val = msg.value;
+      if (cmd === "sleep_timer") {
+        clearSleep();
+        var mins = Number(val);
+        if (mins < 0) {
+          sleepEndChapter = true;
+        } else if (mins > 0) {
+          sleepTimerId = setTimeout(function() {
+            var cur = activeAudio();
+            if (cur && !cur.paused) cur.pause();
+            sleepTimerId = null;
+          }, mins * 60000);
+        }
+        return;
+      }
+      if (!a) return;
+      if (cmd === "play") {
+        if (a.paused) a.play().catch(function(){});
+      } else if (cmd === "pause") {
+        duckPaused = [];
+        if (!a.paused) a.pause();
+      } else if (cmd === "toggle") {
+        if (a.paused) a.play().catch(function(){});
+        else a.pause();
+      } else if (cmd === "skip_forward") {
+        var fwd = Number(val) || 30;
+        a.currentTime = Math.min(isFinite(a.duration) ? a.duration : 1e9, a.currentTime + fwd);
+      } else if (cmd === "skip_backward") {
+        var back = Number(val) || 30;
+        a.currentTime = Math.max(0, a.currentTime - back);
+      } else if (cmd === "next_chapter") {
+        var chs = activeMeta.chapters || [];
+        for (var i = 0; i < chs.length; i++) {
+          if (chs[i].start > a.currentTime + 0.5) { a.currentTime = chs[i].start; break; }
+        }
+      } else if (cmd === "prev_chapter") {
+        var chs2 = activeMeta.chapters || [];
+        var curIdx = -1;
+        for (var j = 0; j < chs2.length; j++) {
+          if (a.currentTime >= chs2[j].start) curIdx = j;
+        }
+        if (curIdx >= 0) {
+          if (a.currentTime - chs2[curIdx].start > 3 || curIdx === 0) a.currentTime = chs2[curIdx].start;
+          else a.currentTime = chs2[curIdx - 1].start;
+        } else {
+          a.currentTime = 0;
+        }
+      } else if (cmd === "set_speed") {
+        var rate = parseFloat(val);
+        if (isFinite(rate) && rate >= 0.5 && rate <= 3.0) a.playbackRate = rate;
+      } else if (cmd === "bookmark") {
+        window.parent.postMessage({
+          type: "ha_absorb_bookmark",
+          itemId: activeMeta.itemId || "",
+          time: a.currentTime,
+          title: typeof val === "string" ? val : ""
+        }, window.location.origin);
+      }
+    }
+  });
+})();
+</script>"""
+        if "</body>" in html:
+            return html.replace("</body>", bridge + "\n</body>", 1)
+        return html + bridge
+
+    async def _handle(self, request: web.Request, path: str) -> web.StreamResponse:
+        rel = (path or "").lstrip("/") or "index.html"
+        base_path = f"/api/{DOMAIN}/absorb/"
+
+        _, absorb_url = get_absorb_config(self.hass)
+        if not absorb_url:
+            absorb_dir = (Path(__file__).parent / "frontend" / "absorb").resolve()
+            target_file = (absorb_dir / rel).resolve()
+            if not str(target_file).startswith(str(absorb_dir)) or not target_file.is_file():
+                target_file = absorb_dir / "index.html"
+            if not target_file.is_file():
+                return web.Response(status=404, text="Absorb Web bundle not found")
+            if target_file.name == "index.html":
+                text = await self.hass.async_add_executor_job(
+                    target_file.read_text, "utf-8"
+                )
+                text = self._inject_bridge(text, base_path)
+                return web.Response(
+                    text=text,
+                    status=200,
+                    content_type="text/html",
+                    headers={"Cache-Control": "no-cache"},
+                )
+            return web.FileResponse(target_file, headers={"Cache-Control": "no-cache"})
+
+        target_url = f"{absorb_url}/{rel}"
+        if request.query_string:
+            target_url = f"{target_url}?{request.query_string}"
+
+        session = async_get_clientsession(self.hass)
+        timeout = aiohttp.ClientTimeout(total=60)
+        async with session.request(request.method, target_url, timeout=timeout) as upstream:
+            ctype = upstream.headers.get("Content-Type", "application/octet-stream")
+            if rel == "index.html" or "text/html" in ctype:
+                text = await upstream.text()
+                text = self._inject_bridge(text, base_path)
+                return web.Response(
+                    text=text,
+                    status=upstream.status,
+                    content_type="text/html",
+                    headers={"Cache-Control": "no-cache"},
+                )
+
+            resp_headers: dict[str, str] = {"Content-Type": ctype}
+            for hdr in ("Content-Length", "Cache-Control", "ETag", "Last-Modified"):
+                if hdr in upstream.headers:
+                    resp_headers[hdr] = upstream.headers[hdr]
+            resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+            await resp.prepare(request)
+            if request.method != "HEAD":
+                try:
+                    async for chunk in upstream.content.iter_chunked(65536):
+                        await resp.write(chunk)
+                except (ConnectionResetError, aiohttp.ClientError):
+                    pass
+            await resp.write_eof()
+            return resp
+
+    async def get(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def head(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+
+class AudiobookshelfAbsProxyView(HomeAssistantView):
+    """Authenticated reverse proxy for Absorb Web -> Audiobookshelf (HTTP + WebSocket)."""
+
+    url = f"/api/{DOMAIN}/abs_proxy/{{path:.*}}"
+    name = f"api:{DOMAIN}:abs_proxy"
+    requires_auth = False
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def _resolve_ctx(self, request: web.Request) -> tuple[UserContext, bool] | None:
+        auth_hdr = request.headers.get("Authorization", "")
+        token = ""
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        if not token:
+            token = (request.query.get("token") or "").strip()
+        if not token:
+            from urllib.parse import unquote
+
+            token = unquote((request.cookies.get("abs_ui_proxy") or "").strip())
+        if not token:
+            return None
+        secret = await async_get_or_create_secret(self.hass)
+        verified = verify_absorb_token(secret, token)
+        if not verified:
+            return None
+        uid, aid, unlocked = verified
+        ctx = resolve_user_context(self.hass, uid, aid)
+        if ctx is None:
+            return None
+        policy_enabled, _ = get_explicit_policy(self.hass, uid)
+        hide_explicit = policy_enabled and not unlocked
+        return ctx, hide_explicit
+
+    @staticmethod
+    def _filter_absorb_json(rel: str, data: Any) -> tuple[Any, bool]:
+        """Strip explicit items from Audiobookshelf JSON payloads when policy is active."""
+        if not isinstance(data, (dict, list)):
+            return data, False
+
+        if re.match(r"^api/items/[^/]+(/play(/[^/]+)?)?$", rel):
+            if isinstance(data, dict):
+                item_obj = data if "media" in data else None
+                if item_obj and _is_explicit_item(item_obj):
+                    return None, True
+                if "mediaMetadata" in data and bool((data.get("mediaMetadata") or {}).get("explicit")):
+                    return None, True
+            return data, False
+
+        if re.match(r"^api/libraries/[^/]+/items$", rel) and isinstance(data, dict):
+            results = data.get("results")
+            if isinstance(results, list):
+                filtered = [it for it in results if isinstance(it, dict) and not _is_explicit_item(it)]
+                removed = len(results) - len(filtered)
+                data["results"] = filtered
+                if isinstance(data.get("total"), int) and removed:
+                    data["total"] = max(0, data["total"] - removed)
+            return data, False
+
+        if re.match(r"^api/libraries/[^/]+/personalized$", rel) and isinstance(data, list):
+            out = []
+            for shelf in data:
+                if not isinstance(shelf, dict):
+                    continue
+                entities = shelf.get("entities")
+                if isinstance(entities, list) and shelf.get("type") in ("book", "podcast", "episode"):
+                    kept = [e for e in entities if isinstance(e, dict) and not _is_explicit_item(e)]
+                    if not kept:
+                        continue
+                    shelf = {**shelf, "entities": kept}
+                out.append(shelf)
+            return out, False
+
+        if re.match(r"^api/libraries/[^/]+/(series|collections)$", rel) and isinstance(data, dict):
+            results = data.get("results")
+            if isinstance(results, list):
+                kept_groups = []
+                for grp in results:
+                    if not isinstance(grp, dict):
+                        continue
+                    books = grp.get("books")
+                    if isinstance(books, list):
+                        kept_books = [b for b in books if isinstance(b, dict) and not _is_explicit_item(b)]
+                        if not kept_books:
+                            continue
+                        grp = {**grp, "books": kept_books}
+                    kept_groups.append(grp)
+                data["results"] = kept_groups
+            return data, False
+
+        if re.match(r"^api/libraries/[^/]+/search$", rel) and isinstance(data, dict):
+            for key in ("book", "podcast"):
+                lst = data.get(key)
+                if isinstance(lst, list):
+                    data[key] = [
+                        entry
+                        for entry in lst
+                        if not _is_explicit_item(
+                            (entry.get("libraryItem") or entry) if isinstance(entry, dict) else {}
+                        )
+                    ]
+            return data, False
+
+        if rel == "api/items/batch/get" and isinstance(data, dict):
+            items = data.get("libraryItems")
+            if isinstance(items, list):
+                data["libraryItems"] = [
+                    it for it in items if isinstance(it, dict) and not _is_explicit_item(it)
+                ]
+            return data, False
+
+        if rel == "api/me/listening-sessions" and isinstance(data, dict):
+            sessions = data.get("sessions")
+            if isinstance(sessions, list):
+                kept = []
+                for sess in sessions:
+                    if not isinstance(sess, dict):
+                        continue
+                    if bool((sess.get("mediaMetadata") or {}).get("explicit")):
+                        continue
+                    li = sess.get("libraryItem")
+                    if isinstance(li, dict) and _is_explicit_item(li):
+                        continue
+                    kept.append(sess)
+                data["sessions"] = kept
+            return data, False
+
+        if rel == "api/me/items-in-progress" and isinstance(data, dict):
+            items = data.get("libraryItems")
+            if isinstance(items, list):
+                data["libraryItems"] = [
+                    it for it in items if isinstance(it, dict) and not _is_explicit_item(it)
+                ]
+            return data, False
+
+        if re.match(r"^api/authors/[^/]+$", rel) and isinstance(data, dict):
+            items = data.get("libraryItems")
+            if isinstance(items, list):
+                data["libraryItems"] = [
+                    it for it in items if isinstance(it, dict) and not _is_explicit_item(it)
+                ]
+            return data, False
+
+        return data, False
+
+    def _build_target_url(self, ctx: UserContext, path: str, request: web.Request) -> str:
+        rel = (path or "").lstrip("/")
+        params = [(k, ctx.api_key if k == "token" else v) for k, v in request.query.items()]
+        base = f"{ctx.base_url}/{rel}" if rel else ctx.base_url
+        if params:
+            from urllib.parse import urlencode
+            return f"{base}?{urlencode(params)}"
+        return base
+
+    async def _handle_ws(
+        self, request: web.Request, ctx: UserContext, path: str
+    ) -> web.WebSocketResponse:
+        ws_server = web.WebSocketResponse()
+        await ws_server.prepare(request)
+
+        target_url = self._build_target_url(ctx, path, request)
+        ws_url = re.sub(r"^http", "ws", target_url, count=1)
+        session = async_get_clientsession(self.hass)
+        headers = {"Authorization": f"Bearer {ctx.api_key}"}
+
+        try:
+            async with session.ws_connect(ws_url, headers=headers) as ws_client:
+                import asyncio
+
+                async def _c2s() -> None:
+                    async for msg in ws_server:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws_client.send_str(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws_client.send_bytes(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.CLOSE:
+                            await ws_client.close()
+
+                async def _s2c() -> None:
+                    async for msg in ws_client:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws_server.send_str(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws_server.send_bytes(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.CLOSE:
+                            await ws_server.close()
+
+                await asyncio.gather(_c2s(), _s2c(), return_exceptions=True)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Absorb WS proxy error: %s", err)
+            await ws_server.close()
+        return ws_server
+
+    async def _handle(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        rel = (path or "").lstrip("/")
+        if rel == "ping":
+            return web.json_response({"success": True})
+
+        resolved = await self._resolve_ctx(request)
+        if resolved is None:
+            return web.Response(status=401, text="Unauthorized")
+        ctx, hide_explicit = resolved
+
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            return await self._handle_ws(request, ctx, path)
+
+        target_url = self._build_target_url(ctx, path, request)
+        headers: dict[str, str] = {"Authorization": f"Bearer {ctx.api_key}"}
+        for hdr in ("Content-Type", "Range", "Accept"):
+            if hdr in request.headers:
+                headers[hdr] = request.headers[hdr]
+
+        body = await request.read() if request.method not in ("GET", "HEAD") else None
+        session = async_get_clientsession(self.hass)
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=60)
+        async with session.request(
+            request.method, target_url, headers=headers, data=body, timeout=timeout
+        ) as upstream:
+            ctype = upstream.headers.get("Content-Type", "")
+            if (
+                hide_explicit
+                and upstream.status == 200
+                and request.method in ("GET", "POST")
+                and "application/json" in ctype
+            ):
+                try:
+                    payload = await upstream.json()
+                    filtered, blocked = self._filter_absorb_json(rel, payload)
+                    if blocked:
+                        return web.json_response(
+                            {"error": "Explicit content is hidden on this display."},
+                            status=403,
+                        )
+                    return web.json_response(filtered, status=200)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            resp_headers: dict[str, str] = {}
+            has_encoding = "Content-Encoding" in upstream.headers
+            allowed_hdrs = (
+                ("Content-Type", "Content-Range", "Accept-Ranges", "Cache-Control")
+                if has_encoding
+                else ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control")
+            )
+            for hdr in allowed_hdrs:
+                if hdr in upstream.headers:
+                    resp_headers[hdr] = upstream.headers[hdr]
+            resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+            await resp.prepare(request)
+            if request.method != "HEAD":
+                try:
+                    async for chunk in upstream.content.iter_chunked(65536):
+                        await resp.write(chunk)
+                except (ConnectionResetError, aiohttp.ClientError):
+                    pass
+            await resp.write_eof()
+            return resp
+
+    async def get(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def post(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def patch(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def put(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def delete(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
+
+    async def head(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        return await self._handle(request, path)
