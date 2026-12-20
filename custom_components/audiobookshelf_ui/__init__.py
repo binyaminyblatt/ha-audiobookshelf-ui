@@ -449,6 +449,8 @@ async def ws_me(
         )
 
     default_ui, absorb_url = get_absorb_config(hass)
+    local_absorb = (Path(__file__).parent / "frontend" / "absorb" / "index.html").is_file()
+    absorb_enabled = bool(absorb_url) or local_absorb
     connection.send_result(
         msg["id"],
         {
@@ -461,8 +463,8 @@ async def ws_me(
             "explicit_policy": policy_enabled,
             "can_unlock_explicit": can_unlock,
             "default_ui": default_ui,
-            "absorb_enabled": bool(absorb_url),
-            "absorb_proxy_url": f"/api/{DOMAIN}/absorb/index.html" if absorb_url else "",
+            "absorb_enabled": absorb_enabled,
+            "absorb_proxy_url": f"/api/{DOMAIN}/absorb/index.html" if absorb_enabled else "",
             "available_users": [
                 {"abs_user_id": c.abs_user_id, "username": c.username} for c in contexts
             ],
@@ -489,8 +491,13 @@ async def ws_absorb_auth(
         return
 
     _, absorb_url = get_absorb_config(hass)
-    if not absorb_url:
-        connection.send_error(msg["id"], "absorb_not_configured", "Absorb Web URL is not configured.")
+    local_absorb = (Path(__file__).parent / "frontend" / "absorb" / "index.html").is_file()
+    if not absorb_url and not local_absorb:
+        connection.send_error(
+            msg["id"],
+            "absorb_not_configured",
+            "Absorb Web bundle is not installed and no external Absorb URL is configured.",
+        )
         return
 
     secret = await async_get_or_create_secret(hass)
@@ -2360,11 +2367,36 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
         self.hass = hass
 
     async def _handle(self, request: web.Request, path: str) -> web.StreamResponse:
+        rel = (path or "").lstrip("/") or "index.html"
+        base_path = f"/api/{DOMAIN}/absorb/"
+
         _, absorb_url = get_absorb_config(self.hass)
         if not absorb_url:
-            return web.Response(status=404, text="Absorb Web URL is not configured")
+            absorb_dir = (Path(__file__).parent / "frontend" / "absorb").resolve()
+            target_file = (absorb_dir / rel).resolve()
+            if not str(target_file).startswith(str(absorb_dir)) or not target_file.is_file():
+                target_file = absorb_dir / "index.html"
+            if not target_file.is_file():
+                return web.Response(status=404, text="Absorb Web bundle not found")
+            if target_file.name == "index.html":
+                text = await self.hass.async_add_executor_job(
+                    target_file.read_text, "utf-8"
+                )
+                text = re.sub(
+                    r'<base\s+href=["\'][^"\']*["\']\s*/?>',
+                    f'<base href="{base_path}">',
+                    text,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                return web.Response(
+                    text=text,
+                    status=200,
+                    content_type="text/html",
+                    headers={"Cache-Control": "no-cache"},
+                )
+            return web.FileResponse(target_file, headers={"Cache-Control": "no-cache"})
 
-        rel = (path or "").lstrip("/") or "index.html"
         target_url = f"{absorb_url}/{rel}"
         if request.query_string:
             target_url = f"{target_url}?{request.query_string}"
@@ -2375,7 +2407,6 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
             ctype = upstream.headers.get("Content-Type", "application/octet-stream")
             if rel == "index.html" or "text/html" in ctype:
                 text = await upstream.text()
-                base_path = f"/api/{DOMAIN}/absorb/"
                 text = re.sub(
                     r'<base\s+href=["\'][^"\']*["\']\s*/?>',
                     f'<base href="{base_path}">',
