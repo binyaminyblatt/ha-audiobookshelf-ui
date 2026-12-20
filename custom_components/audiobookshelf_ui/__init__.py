@@ -75,9 +75,39 @@ async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
         _LOGGER.debug("Could not auto-register Lovelace resource: %s", err)
 
 
+async def _ensure_absorb_web_bundle(hass: HomeAssistant) -> None:
+    """Download and extract the static Absorb Web bundle if not yet present."""
+    absorb_dir = Path(__file__).parent / "frontend" / "absorb"
+    if (absorb_dir / "index.html").is_file():
+        return
+    url = "https://github.com/pounat/absorb/releases/download/v1.15.1-319/absorb-web.zip"
+    try:
+        session = async_get_clientsession(hass)
+        timeout = aiohttp.ClientTimeout(total=180)
+        async with session.get(url, timeout=timeout) as resp:
+            if resp.status >= 400:
+                _LOGGER.warning("Could not download Absorb Web bundle (%s): HTTP %s", url, resp.status)
+                return
+            data = await resp.read()
+
+        def _extract() -> None:
+            import io
+            import zipfile
+
+            absorb_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                zf.extractall(absorb_dir)
+
+        await hass.async_add_executor_job(_extract)
+        _LOGGER.info("Installed static Absorb Web bundle to %s", absorb_dir)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Failed to install Absorb Web bundle: %s", err)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Audiobookshelf UI from a config entry."""
     await async_get_or_create_secret(hass)
+    hass.async_create_task(_ensure_absorb_web_bundle(hass))
 
     if not hass.data.get(_STATIC_KEY):
         frontend_dir = Path(__file__).parent / "frontend"
