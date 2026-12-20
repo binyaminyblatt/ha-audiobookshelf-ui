@@ -264,6 +264,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       localStorage.setItem("flutter.server_backend", JSON.stringify("audiobookshelf"));
       localStorage.setItem("flutter.saved_accounts", JSON.stringify(JSON.stringify([savedAccount])));
       localStorage.setItem("flutter.active_account_scope", JSON.stringify(scopeKey));
+      document.cookie = `abs_ui_proxy=${encodeURIComponent(auth.token)}; path=${auth.abs_proxy_path}; SameSite=Lax`;
     } catch (err) {
       this._absorbError = `Could not seed Absorb session: ${err?.message || err}`;
     }
