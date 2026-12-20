@@ -2548,6 +2548,10 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
         return ws_server
 
     async def _handle(self, request: web.Request, path: str = "") -> web.StreamResponse:
+        rel = (path or "").lstrip("/")
+        if rel == "ping":
+            return web.json_response({"success": True})
+
         ctx = await self._resolve_ctx(request)
         if ctx is None:
             return web.Response(status=401, text="Unauthorized")
