@@ -2417,10 +2417,45 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
   window.__haAbsorbBridgeInstalled = true;
   var audios = new Set();
   var duckPaused = [];
+  var activeMeta = { itemId: "", title: "", chapters: [], duration: 0 };
+  var sleepTimerId = null;
+  var sleepEndChapter = false;
+
+  function notifyState(a) {
+    try {
+      window.parent.postMessage({
+        type: "ha_absorb_state",
+        playing: Boolean(a && !a.paused && !a.ended),
+        title: activeMeta.title || "",
+        itemId: activeMeta.itemId || "",
+        currentTime: a ? a.currentTime : 0
+      }, window.location.origin);
+    } catch (e) {}
+  }
+
   function track(el) {
-    if (el && el.tagName === "AUDIO") audios.add(el);
+    if (el && el.tagName === "AUDIO" && !audios.has(el)) {
+      audios.add(el);
+      el.addEventListener("play", function() { notifyState(el); });
+      el.addEventListener("pause", function() { notifyState(el); });
+      el.addEventListener("ended", function() { notifyState(el); });
+      el.addEventListener("timeupdate", function() {
+        if (sleepEndChapter && activeMeta.chapters.length) {
+          var t = el.currentTime;
+          for (var i = 0; i < activeMeta.chapters.length; i++) {
+            var ch = activeMeta.chapters[i];
+            if (t >= ch.start && t < ch.end && (ch.end - t) <= 0.4) {
+              sleepEndChapter = false;
+              el.pause();
+              break;
+            }
+          }
+        }
+      });
+    }
     return el;
   }
+
   var origCreate = document.createElement.bind(document);
   document.createElement = function(tag, opts) {
     return track(origCreate(tag, opts));
@@ -2430,6 +2465,30 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
     track(this);
     return origPlay.apply(this, arguments);
   };
+
+  if (window.fetch) {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      var url = typeof input === "string" ? input : (input && input.url) || "";
+      return origFetch(input, init).then(function(resp) {
+        if (url.indexOf("/api/items/") !== -1 && url.indexOf("/play") !== -1 && resp.ok) {
+          resp.clone().json().then(function(data) {
+            if (data && typeof data === "object") {
+              activeMeta = {
+                itemId: data.libraryItemId || "",
+                title: data.displayTitle || (data.mediaMetadata && data.mediaMetadata.title) || "",
+                chapters: Array.isArray(data.chapters) ? data.chapters : [],
+                duration: Number(data.duration) || 0
+              };
+              notifyState(activeAudio());
+            }
+          }).catch(function(){});
+        }
+        return resp;
+      });
+    };
+  }
+
   function activeAudio() {
     var list = Array.from(audios).concat(Array.from(document.querySelectorAll("audio")));
     for (var i = 0; i < list.length; i++) {
@@ -2437,6 +2496,12 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
     }
     return list[list.length - 1] || null;
   }
+
+  function clearSleep() {
+    if (sleepTimerId) { clearTimeout(sleepTimerId); sleepTimerId = null; }
+    sleepEndChapter = false;
+  }
+
   window.addEventListener("message", function(ev) {
     if (ev.origin !== window.location.origin) return;
     var msg = ev.data;
@@ -2461,9 +2526,23 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
     }
     if (msg.type === "ha_absorb_control") {
       var a = activeAudio();
-      if (!a) return;
       var cmd = msg.command;
       var val = msg.value;
+      if (cmd === "sleep_timer") {
+        clearSleep();
+        var mins = Number(val);
+        if (mins < 0) {
+          sleepEndChapter = true;
+        } else if (mins > 0) {
+          sleepTimerId = setTimeout(function() {
+            var cur = activeAudio();
+            if (cur && !cur.paused) cur.pause();
+            sleepTimerId = null;
+          }, mins * 60000);
+        }
+        return;
+      }
+      if (!a) return;
       if (cmd === "play") {
         if (a.paused) a.play().catch(function(){});
       } else if (cmd === "pause") {
@@ -2478,9 +2557,33 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
       } else if (cmd === "skip_backward") {
         var back = Number(val) || 30;
         a.currentTime = Math.max(0, a.currentTime - back);
+      } else if (cmd === "next_chapter") {
+        var chs = activeMeta.chapters || [];
+        for (var i = 0; i < chs.length; i++) {
+          if (chs[i].start > a.currentTime + 0.5) { a.currentTime = chs[i].start; break; }
+        }
+      } else if (cmd === "prev_chapter") {
+        var chs2 = activeMeta.chapters || [];
+        var curIdx = -1;
+        for (var j = 0; j < chs2.length; j++) {
+          if (a.currentTime >= chs2[j].start) curIdx = j;
+        }
+        if (curIdx >= 0) {
+          if (a.currentTime - chs2[curIdx].start > 3 || curIdx === 0) a.currentTime = chs2[curIdx].start;
+          else a.currentTime = chs2[curIdx - 1].start;
+        } else {
+          a.currentTime = 0;
+        }
       } else if (cmd === "set_speed") {
         var rate = parseFloat(val);
         if (isFinite(rate) && rate >= 0.5 && rate <= 3.0) a.playbackRate = rate;
+      } else if (cmd === "bookmark") {
+        window.parent.postMessage({
+          type: "ha_absorb_bookmark",
+          itemId: activeMeta.itemId || "",
+          time: a.currentTime,
+          title: typeof val === "string" ? val : ""
+        }, window.location.origin);
       }
     }
   });
