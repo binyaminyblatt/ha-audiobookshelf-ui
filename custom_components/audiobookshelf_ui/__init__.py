@@ -2402,6 +2402,94 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
 
+    @staticmethod
+    def _inject_bridge(html: str, base_path: str) -> str:
+        html = re.sub(
+            r'<base\s+href=["\'][^"\']*["\']\s*/?>',
+            f'<base href="{base_path}">',
+            html,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        bridge = """<script>
+(function(){
+  if (window.__haAbsorbBridgeInstalled) return;
+  window.__haAbsorbBridgeInstalled = true;
+  var audios = new Set();
+  var duckPaused = [];
+  function track(el) {
+    if (el && el.tagName === "AUDIO") audios.add(el);
+    return el;
+  }
+  var origCreate = document.createElement.bind(document);
+  document.createElement = function(tag, opts) {
+    return track(origCreate(tag, opts));
+  };
+  var origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function() {
+    track(this);
+    return origPlay.apply(this, arguments);
+  };
+  function activeAudio() {
+    var list = Array.from(audios).concat(Array.from(document.querySelectorAll("audio")));
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i].paused && !list[i].ended) return list[i];
+    }
+    return list[list.length - 1] || null;
+  }
+  window.addEventListener("message", function(ev) {
+    if (ev.origin !== window.location.origin) return;
+    var msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "ha_absorb_duck") {
+      var list = Array.from(audios).concat(Array.from(document.querySelectorAll("audio")));
+      if (msg.ducked) {
+        duckPaused = [];
+        list.forEach(function(a) {
+          if (!a.paused && !a.ended) {
+            duckPaused.push(a);
+            a.pause();
+          }
+        });
+      } else {
+        duckPaused.forEach(function(a) {
+          if (a.paused && !a.ended) a.play().catch(function(){});
+        });
+        duckPaused = [];
+      }
+      return;
+    }
+    if (msg.type === "ha_absorb_control") {
+      var a = activeAudio();
+      if (!a) return;
+      var cmd = msg.command;
+      var val = msg.value;
+      if (cmd === "play") {
+        if (a.paused) a.play().catch(function(){});
+      } else if (cmd === "pause") {
+        duckPaused = [];
+        if (!a.paused) a.pause();
+      } else if (cmd === "toggle") {
+        if (a.paused) a.play().catch(function(){});
+        else a.pause();
+      } else if (cmd === "skip_forward") {
+        var fwd = Number(val) || 30;
+        a.currentTime = Math.min(isFinite(a.duration) ? a.duration : 1e9, a.currentTime + fwd);
+      } else if (cmd === "skip_backward") {
+        var back = Number(val) || 30;
+        a.currentTime = Math.max(0, a.currentTime - back);
+      } else if (cmd === "set_speed") {
+        var rate = parseFloat(val);
+        if (isFinite(rate) && rate >= 0.5 && rate <= 3.0) a.playbackRate = rate;
+      }
+    }
+  });
+})();
+</script>"""
+        if "</body>" in html:
+            return html.replace("</body>", bridge + "\n</body>", 1)
+        return html + bridge
+
     async def _handle(self, request: web.Request, path: str) -> web.StreamResponse:
         rel = (path or "").lstrip("/") or "index.html"
         base_path = f"/api/{DOMAIN}/absorb/"
@@ -2418,13 +2506,7 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
                 text = await self.hass.async_add_executor_job(
                     target_file.read_text, "utf-8"
                 )
-                text = re.sub(
-                    r'<base\s+href=["\'][^"\']*["\']\s*/?>',
-                    f'<base href="{base_path}">',
-                    text,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
+                text = self._inject_bridge(text, base_path)
                 return web.Response(
                     text=text,
                     status=200,
@@ -2443,13 +2525,7 @@ class AudiobookshelfAbsorbProxyView(HomeAssistantView):
             ctype = upstream.headers.get("Content-Type", "application/octet-stream")
             if rel == "index.html" or "text/html" in ctype:
                 text = await upstream.text()
-                text = re.sub(
-                    r'<base\s+href=["\'][^"\']*["\']\s*/?>',
-                    f'<base href="{base_path}">',
-                    text,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
+                text = self._inject_bridge(text, base_path)
                 return web.Response(
                     text=text,
                     status=upstream.status,

@@ -295,6 +295,13 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   async _applyVoiceCommand(cmd) {
     if (!cmd || !this._me?.mapped) return;
+    if (cmd.action === "player_control") {
+      this._handleVoicePlayerControl(cmd.command, cmd.value);
+      return;
+    }
+    if (this._resolveUiStyle() === "absorb") {
+      this._setUiStyleOverride("classic");
+    }
     if (cmd.action === "play" && cmd.item_id) {
       await this._startPlayback(cmd.item_id, cmd.episode_id || null);
     } else if (cmd.action === "open_author") {
@@ -321,6 +328,14 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   }
 
   _handleVoicePlayerControl(command, value) {
+    if (this._resolveUiStyle() === "absorb") {
+      const frame = this.shadowRoot?.querySelector("#absorb-frame");
+      frame?.contentWindow?.postMessage(
+        { type: "ha_absorb_control", command, value },
+        window.location.origin
+      );
+      return;
+    }
     if (!this._session) return;
     switch (command) {
       case "play":
@@ -3956,11 +3971,21 @@ window.customCards.push({
               engine.duckPauseInProgress = false;
             }
           }
+          const absorbWin = engine.activeCard?.shadowRoot?.querySelector("#absorb-frame")?.contentWindow;
+          if (absorbWin) {
+            absorbWin.postMessage({ type: "ha_absorb_duck", ducked: true }, window.location.origin);
+          }
         } else if (
           newState === "idle" &&
-          (oldState === "listening" || oldState === "processing" || oldState === "responding") &&
-          engine.duckedByAssistant
+          (oldState === "listening" || oldState === "processing" || oldState === "responding")
         ) {
+          const absorbWin = engine.activeCard?.shadowRoot?.querySelector("#absorb-frame")?.contentWindow;
+          if (absorbWin) {
+            setTimeout(() => {
+              absorbWin.postMessage({ type: "ha_absorb_duck", ducked: false }, window.location.origin);
+            }, 500);
+          }
+          if (!engine.duckedByAssistant) return;
           if (engine.duckResumeTimer) clearTimeout(engine.duckResumeTimer);
           engine.duckResumeTimer = setTimeout(() => {
             engine.duckResumeTimer = null;
