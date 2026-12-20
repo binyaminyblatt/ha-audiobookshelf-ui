@@ -726,11 +726,13 @@ class AudiobookshelfPlayerCard extends HTMLElement {
       } else if (!me.libraries?.length) {
         this._selectedLibraryId = null;
       }
-      await this._loadHomeData();
-      if (this._selectedLibraryId) {
-        this._loadLibraryItems(0);
-      } else {
-        this._libraryItems = [];
+      if (this._resolveUiStyle() !== "absorb") {
+        await this._loadHomeData();
+        if (this._selectedLibraryId) {
+          this._loadLibraryItems(0);
+        } else {
+          this._libraryItems = [];
+        }
       }
       try {
         const pending = await this._hass.callWS({ type: "audiobookshelf_ui/consume_command" });

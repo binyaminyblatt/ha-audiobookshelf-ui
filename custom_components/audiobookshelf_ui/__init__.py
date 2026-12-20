@@ -2578,13 +2578,13 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
             request.method, target_url, headers=headers, data=body, timeout=timeout
         ) as upstream:
             resp_headers: dict[str, str] = {}
-            for hdr in (
-                "Content-Type",
-                "Content-Length",
-                "Content-Range",
-                "Accept-Ranges",
-                "Cache-Control",
-            ):
+            has_encoding = "Content-Encoding" in upstream.headers
+            allowed_hdrs = (
+                ("Content-Type", "Content-Range", "Accept-Ranges", "Cache-Control")
+                if has_encoding
+                else ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control")
+            )
+            for hdr in allowed_hdrs:
                 if hdr in upstream.headers:
                     resp_headers[hdr] = upstream.headers[hdr]
             resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
