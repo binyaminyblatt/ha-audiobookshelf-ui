@@ -2676,7 +2676,9 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
         if not token:
             token = (request.query.get("token") or "").strip()
         if not token:
-            token = (request.cookies.get("abs_ui_proxy") or "").strip()
+            from urllib.parse import unquote
+
+            token = unquote((request.cookies.get("abs_ui_proxy") or "").strip())
         if not token:
             return None
         secret = await async_get_or_create_secret(self.hass)
