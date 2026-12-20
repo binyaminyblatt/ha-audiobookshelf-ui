@@ -2655,6 +2655,30 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
                     ]
             return data, False
 
+        if rel == "api/items/batch/get" and isinstance(data, dict):
+            items = data.get("libraryItems")
+            if isinstance(items, list):
+                data["libraryItems"] = [
+                    it for it in items if isinstance(it, dict) and not _is_explicit_item(it)
+                ]
+            return data, False
+
+        if rel == "api/me/listening-sessions" and isinstance(data, dict):
+            sessions = data.get("sessions")
+            if isinstance(sessions, list):
+                kept = []
+                for sess in sessions:
+                    if not isinstance(sess, dict):
+                        continue
+                    if bool((sess.get("mediaMetadata") or {}).get("explicit")):
+                        continue
+                    li = sess.get("libraryItem")
+                    if isinstance(li, dict) and _is_explicit_item(li):
+                        continue
+                    kept.append(sess)
+                data["sessions"] = kept
+            return data, False
+
         if rel == "api/me/items-in-progress" and isinstance(data, dict):
             items = data.get("libraryItems")
             if isinstance(items, list):
