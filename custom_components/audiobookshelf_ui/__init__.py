@@ -2548,16 +2548,6 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
         return ws_server
 
     async def _handle(self, request: web.Request, path: str = "") -> web.StreamResponse:
-        if request.method == "OPTIONS":
-            return web.Response(
-                status=204,
-                headers={
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
-                    "Access-Control-Allow-Headers": "Authorization, Content-Type, Range",
-                },
-            )
-
         ctx = await self._resolve_ctx(request)
         if ctx is None:
             return web.Response(status=401, text="Unauthorized")
@@ -2614,7 +2604,4 @@ class AudiobookshelfAbsProxyView(HomeAssistantView):
         return await self._handle(request, path)
 
     async def head(self, request: web.Request, path: str = "") -> web.StreamResponse:
-        return await self._handle(request, path)
-
-    async def options(self, request: web.Request, path: str = "") -> web.StreamResponse:
         return await self._handle(request, path)
