@@ -20,7 +20,7 @@
           "add_mapping": "Add user mapping",
           "remove_mapping": "Remove user mapping",
           "public_displays": "Public display & explicit filter",
-          "absorb_ui": "Absorb Web UI option"
+          "absorb_ui": "Absorb Web UI (Beta)"
         }
       },
       "public_displays": {
@@ -32,8 +32,8 @@
         }
       },
       "absorb_ui": {
-        "title": "Absorb Web UI Option",
-        "description": "Configure an Absorb Web (pounat/absorb) URL to serve as an optional second UI with automatic per-user login via Home Assistant.",
+        "title": "Absorb Web UI (Beta)",
+        "description": "Configure the optional Absorb Web (pounat/absorb) beta UI with automatic per-user login via Home Assistant. Leave Absorb Web URL blank to use the built-in static bundle.",
         "data": {
           "default_ui": "Default UI style",
           "absorb_url": "Absorb Web URL (e.g. http://192.168.1.50:8080/absorb)"

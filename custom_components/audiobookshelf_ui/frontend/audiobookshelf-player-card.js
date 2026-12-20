@@ -3119,7 +3119,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
           <div class="topbar">
             <div class="brand">
               <span id="brand-trigger">Audiobookshelf</span>
-              <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;">v0.7.0 · Absorb</span>
+              <span style="font-size:10px;opacity:0.45;font-weight:400;margin-left:2px;">v0.7.0 · Absorb (Beta)</span>
               ${this._renderUserBadge()}
               ${relockBtn}
             </div>
@@ -3167,7 +3167,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._hideAbsorbIframe();
 
     const switchToAbsorbBtn = this._me?.absorb_enabled
-      ? `<button class="tab-btn" id="btn-switch-ui" data-target-ui="absorb" title="Switch to Absorb Web UI">Absorb UI</button>`
+      ? `<button class="tab-btn" id="btn-switch-ui" data-target-ui="absorb" title="Switch to Absorb Web UI (Beta)">Absorb (Beta)</button>`
       : "";
 
     root.innerHTML = `

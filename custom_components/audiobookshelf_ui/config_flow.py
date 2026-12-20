@@ -136,7 +136,7 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
         schema = vol.Schema(
             {
                 vol.Required(CONF_DEFAULT_UI, default=current_default): vol.In(
-                    {"classic": "Classic UI (built-in)", "absorb": "Absorb Web UI"}
+                    {"classic": "Classic UI (built-in)", "absorb": "Absorb Web UI (Beta)"}
                 ),
                 vol.Optional(CONF_ABSORB_URL, default=current_url): str,
             }
