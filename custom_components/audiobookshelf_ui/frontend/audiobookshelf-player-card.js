@@ -53,6 +53,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
     this._lastPausedAt = 0;
     this._toast = null;
     this._toastTimer = null;
+    this._uiStyleOverride = null;
     this._absorbAuth = null;
     this._absorbAuthForUser = null;
     this._absorbLoading = false;
@@ -117,6 +118,9 @@ class AudiobookshelfPlayerCard extends HTMLElement {
 
   _resolveUiStyle() {
     if (!this._me?.absorb_enabled) return "classic";
+    if (this._uiStyleOverride === "absorb" || this._uiStyleOverride === "classic") {
+      return this._uiStyleOverride;
+    }
     const cfgStyle = String(this._config?.ui_style || "").toLowerCase();
     if (cfgStyle === "absorb" || cfgStyle === "classic") return cfgStyle;
     try {
@@ -129,6 +133,7 @@ class AudiobookshelfPlayerCard extends HTMLElement {
   }
 
   _setUiStyleOverride(style) {
+    this._uiStyleOverride = style;
     try {
       localStorage.setItem("abs_ui_style_override", style);
     } catch {
