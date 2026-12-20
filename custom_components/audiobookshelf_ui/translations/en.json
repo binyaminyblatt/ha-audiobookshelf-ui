@@ -33,10 +33,9 @@
       },
       "absorb_ui": {
         "title": "Absorb Web UI (Beta)",
-        "description": "Configure the optional Absorb Web (pounat/absorb) beta UI with automatic per-user login via Home Assistant. Leave Absorb Web URL blank to use the built-in static bundle.",
+        "description": "Choose whether the built-in Classic UI or the Absorb Web UI (Beta) is used by default.",
         "data": {
-          "default_ui": "Default UI style",
-          "absorb_url": "Absorb Web URL (e.g. http://192.168.1.50:8080/absorb)"
+          "default_ui": "Default UI style"
         }
       },
       "add_mapping": {

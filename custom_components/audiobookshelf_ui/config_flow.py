@@ -121,16 +121,15 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
     async def async_step_absorb_ui(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Configure the optional Absorb Web UI (pounat/absorb) integration."""
+        """Configure the default UI style (Classic vs Absorb Web UI Beta)."""
         opts = self._preserved_options()
         current_default = str(opts.get(CONF_DEFAULT_UI) or "classic")
         if current_default not in ("classic", "absorb"):
             current_default = "classic"
-        current_url = str(opts.get(CONF_ABSORB_URL) or "")
 
         if user_input is not None:
             opts[CONF_DEFAULT_UI] = str(user_input.get(CONF_DEFAULT_UI) or "classic")
-            opts[CONF_ABSORB_URL] = str(user_input.get(CONF_ABSORB_URL) or "").strip().rstrip("/")
+            opts.pop(CONF_ABSORB_URL, None)
             return self.async_create_entry(data=opts)
 
         schema = vol.Schema(
@@ -138,7 +137,6 @@ class AudiobookshelfUIOptionsFlow(OptionsFlowWithReload):
                 vol.Required(CONF_DEFAULT_UI, default=current_default): vol.In(
                     {"classic": "Classic UI (built-in)", "absorb": "Absorb Web UI (Beta)"}
                 ),
-                vol.Optional(CONF_ABSORB_URL, default=current_url): str,
             }
         )
         return self.async_show_form(step_id="absorb_ui", data_schema=schema)
