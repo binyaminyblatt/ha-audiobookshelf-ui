@@ -80,9 +80,28 @@ async def _ensure_absorb_web_bundle(hass: HomeAssistant) -> None:
     absorb_dir = Path(__file__).parent / "frontend" / "absorb"
     if (absorb_dir / "index.html").is_file():
         return
-    url = "https://github.com/pounat/absorb/releases/download/v1.15.1-319/absorb-web.zip"
+    fallback_url = "https://github.com/pounat/absorb/releases/download/v1.15.1-319/absorb-1.15.1-319-pre-web.zip"
+    url = fallback_url
     try:
         session = async_get_clientsession(hass)
+        try:
+            async with session.get(
+                "https://api.github.com/repos/pounat/absorb/releases?per_page=5",
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as rel_resp:
+                if rel_resp.status == 200:
+                    releases = await rel_resp.json()
+                    for rel in releases or []:
+                        for asset in rel.get("assets") or []:
+                            dl = str(asset.get("browser_download_url") or "")
+                            if dl.endswith("-web.zip"):
+                                url = dl
+                                break
+                        if url != fallback_url:
+                            break
+        except Exception:  # noqa: BLE001
+            pass
+
         timeout = aiohttp.ClientTimeout(total=180)
         async with session.get(url, timeout=timeout) as resp:
             if resp.status >= 400:
