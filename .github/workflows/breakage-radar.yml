@@ -1,0 +1,27 @@
+name: Breakage Radar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  breakage-radar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan for scheduled Home Assistant removals
+        uses: Booyaka101/hass-breakage-radar@v1.30.0
+        with:
+          path: custom_components
+          rules: index
+          fail-on: imminent
+          window-days: "90"
+          require-complete: "true"
